@@ -83,8 +83,13 @@ fn health_fetch_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
 /// they skip the gate entirely (it's one resource, a handful of calls) so they
 /// aren't stuck behind whatever the list sweep still holds permits for, and
 /// they are never cancelled. `Some(None)` is the "no permit held" case.
+///
+/// `resource_id` is the row the fetch decorates: if that row has scrolled (or
+/// been filtered) off screen by the time a slot frees, the fetch is dropped
+/// too, so the rows now in view don't wait behind it. `None` opts out.
 async fn acquire_list_decoration_permit(
     priority: bool,
+    resource_id: Option<&str>,
 ) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
     if priority {
         return Some(None);
@@ -94,6 +99,9 @@ async fn acquire_list_decoration_permit(
     // still proceeds, matching the previous behavior.
     let permit = health_fetch_gate().acquire_owned().await.ok();
     if crate::ui::state::list_decoration_generation() != generation {
+        return None;
+    }
+    if resource_id.is_some_and(|id| !crate::ui::state::list_decoration_wanted(id)) {
         return None;
     }
     Some(permit)
@@ -6953,7 +6961,8 @@ fn spawn_load_health(
         // HEALTH_FETCH_CONCURRENCY resources hit ARM/Monitor at once. The task is
         // already spawned; it just parks here until a slot frees — unless the
         // queue was cancelled meanwhile, in which case it quietly goes away.
-        let Some(_permit) = acquire_list_decoration_permit(priority).await else {
+        let Some(_permit) = acquire_list_decoration_permit(priority, Some(&resource_id)).await
+        else {
             return;
         };
         // Two independent signals feed the health badge, fetched concurrently:
@@ -7039,7 +7048,8 @@ fn spawn_load_container_app_overview(
         // resource (and auto-refresh re-fires it every interval), so ungated
         // it recreates exactly the ARM 429 burst the semaphore exists to
         // smooth.
-        let Some(_permit) = acquire_list_decoration_permit(priority).await else {
+        let Some(_permit) = acquire_list_decoration_permit(priority, Some(&resource_id)).await
+        else {
             return;
         };
         let result = crate::azure::container_app_overview::fetch(&auth, &resource_id)
@@ -7070,7 +7080,7 @@ fn spawn_load_container_app_replicas(
         // Gated like the overview fetch: every health fan-out re-emits
         // `ContainerAppRevisionMetaLoaded`, whose handler re-spawns this per
         // app — on the auto-refresh timer that's another per-resource burst.
-        let Some(_permit) = acquire_list_decoration_permit(/* priority */ false).await else {
+        let Some(_permit) = acquire_list_decoration_permit(/* priority */ false, None).await else {
             return;
         };
         let result =
@@ -7101,7 +7111,8 @@ fn spawn_load_function_app_image(
     tokio::spawn(async move {
         // Gated like the overview fetch: one `config/web` GET per Function App
         // on every list load *and* every auto-refresh tick.
-        let Some(_permit) = acquire_list_decoration_permit(priority).await else {
+        let Some(_permit) = acquire_list_decoration_permit(priority, Some(&resource_id)).await
+        else {
             return;
         };
         let result = crate::azure::function_app_config::fetch(&auth, &resource_id)
@@ -7214,6 +7225,9 @@ fn sweep_visible_list_decorations(
     if state.view != View::List {
         return;
     }
+    // Rows that left the window (scroll, filter, favorites-only) give up
+    // their place in the queue so the rows now in view are fetched first.
+    state.drop_offscreen_list_decorations();
     spawn_missing_list_health(state, auth, tx, /* force */ false);
     spawn_missing_container_app_overview(state, auth, tx, /* force */ false);
     spawn_missing_function_app_image(state, auth, tx, /* force */ false);
@@ -11320,6 +11334,34 @@ mod tests {
     }
 
     #[test]
+    fn favorites_only_drops_fetches_for_rows_that_left_the_window() {
+        let auth = AzureAuth::demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut state = windowed_list_state();
+        sweep_visible_list_decorations(&mut state, &auth, &tx);
+        drain(&mut rx);
+        assert!(state.health.pending.contains("/r/010"));
+
+        // Favorite one off-screen row and narrow the list to favorites.
+        state.config.toggle_favorite("/r/025");
+        state.favorites_only = true;
+        state.list_view_top.set(0);
+        sweep_visible_list_decorations(&mut state, &auth, &tx);
+
+        // The old window's markers are gone; only the favorite is in flight.
+        let pending: Vec<&String> = state.health.pending.iter().collect();
+        assert_eq!(pending, ["/r/025"]);
+        assert!(state
+            .container_app_overview
+            .pending
+            .is_subset(&state.health.pending));
+        assert!(state.func_image.pending.is_subset(&state.health.pending));
+        // ...and a task still queued for an old row bails at the gate.
+        assert!(crate::ui::state::list_decoration_wanted("/r/025"));
+        assert!(!crate::ui::state::list_decoration_wanted("/r/010"));
+    }
+
+    #[test]
     fn sweep_is_a_noop_outside_the_list_view() {
         let auth = AzureAuth::demo();
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -11410,7 +11452,9 @@ mod tests {
             .acquire_many_owned(HEALTH_FETCH_CONCURRENCY as u32)
             .await
             .unwrap();
-        let queued = tokio::spawn(acquire_list_decoration_permit(/* priority */ false));
+        let queued = tokio::spawn(acquire_list_decoration_permit(
+            /* priority */ false, None,
+        ));
         // Give the task a chance to park on the semaphore.
         tokio::task::yield_now().await;
         assert!(!queued.is_finished(), "must wait for a permit");
@@ -11429,7 +11473,7 @@ mod tests {
             .acquire_many_owned(HEALTH_FETCH_CONCURRENCY as u32)
             .await
             .unwrap();
-        let permit = acquire_list_decoration_permit(/* priority */ true).await;
+        let permit = acquire_list_decoration_permit(/* priority */ true, None).await;
         assert!(matches!(permit, Some(None)));
     }
 

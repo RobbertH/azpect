@@ -778,6 +778,29 @@ pub fn list_decoration_generation() -> u64 {
     LIST_DECORATION_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Resource ids of the rows the list showed at its last draw, published by
+/// [`AppState::drop_offscreen_list_decorations`]. A gated list-decoration
+/// fetch checks it once it finally gets a permit and bails out if its row has
+/// left the screen meanwhile — so scrolling, filtering or toggling
+/// favorites-only puts the rows now in view at the front of the queue instead
+/// of behind every row that was visible earlier. `None` until the first sweep
+/// (no window known → nothing is skipped).
+static LIST_DECORATION_WINDOW: std::sync::Mutex<Option<HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a queued list-decoration fetch for `resource_id` is still worth
+/// running, i.e. its row is in the window last published to
+/// [`LIST_DECORATION_WINDOW`].
+pub fn list_decoration_wanted(resource_id: &str) -> bool {
+    let window = LIST_DECORATION_WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match window.as_ref() {
+        Some(visible) => visible.contains(resource_id),
+        None => true,
+    }
+}
+
 /// Per-resource cached Azure Resource Health availability. Populated by a
 /// background fetch kicked off after `ResourcesLoaded`; consumed by
 /// `azure::health::derive` to outrank the metric-derived heuristic.
@@ -3385,6 +3408,29 @@ impl AppState {
         self.container_app_overview.pending.clear();
         self.replica_instances.pending.clear();
         self.func_image.pending.clear();
+    }
+
+    /// Give up on per-row decoration fetches (health, Container App overview,
+    /// Function App image) for rows that are no longer on screen: publish the
+    /// current window so their queued tasks bail out when they reach the
+    /// front of the gate, and forget their pending markers so the sweep
+    /// re-issues them if the row scrolls back into view. A fetch that already
+    /// holds a permit still runs and lands normally. Replica fetches are left
+    /// alone — the sweep has no way to re-issue them.
+    pub fn drop_offscreen_list_decorations(&mut self) {
+        let visible: HashSet<String> = self
+            .visible_list_resources()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect();
+        self.health.pending.retain(|id| visible.contains(id));
+        self.container_app_overview
+            .pending
+            .retain(|id| visible.contains(id));
+        self.func_image.pending.retain(|id| visible.contains(id));
+        *LIST_DECORATION_WINDOW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(visible);
     }
 
     /// Re-anchor `list_cursor` after `resources` is replaced (e.g. by the 60s
