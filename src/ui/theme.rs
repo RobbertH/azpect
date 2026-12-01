@@ -122,6 +122,11 @@ impl Theme {
         }
     }
 
+    /// Style for a table's column-header row.
+    pub fn table_header(&self) -> Style {
+        Style::default().fg(self.muted).add_modifier(Modifier::BOLD)
+    }
+
     pub fn selection(&self) -> Style {
         Style::default()
             .bg(self.selection_bg)

@@ -131,7 +131,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let Some(gw_id) = gateway_id(state) else {
         super::muted_line(frame, inner, "no Application Gateway selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
@@ -141,7 +141,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.critical),
         )));
         frame.render_widget(p, inner);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -204,7 +204,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn render_row(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
@@ -258,10 +258,6 @@ fn render_row(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
     } else {
         Line::from(spans)
     }
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {

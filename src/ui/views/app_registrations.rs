@@ -5,9 +5,9 @@
 
 use chrono::Utc;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -28,25 +28,16 @@ const DEAD_DAYS: i64 = 365;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.app_reg.apps_filter.value();
-    let filter_active = state.app_reg.apps_filter_active;
+    let filter_value = state.app_reg.apps_nav.filter.value();
+    let filter_active = state.app_reg.apps_nav.filter_active;
     let total = state.app_reg.apps.as_ref().map(|v| v.len());
     let filtered = state.app_reg.filtered_apps();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" app registrations ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
     if state.app_reg.activity_note.is_some() {
         // Blank LAST SIGN-IN must not read as "unused" — flag why it's blank.
         title_spans.push(Span::styled(
@@ -54,26 +45,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.degraded),
         ));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     if let Some(err) = state.app_reg.apps_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -136,33 +114,25 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 "APP ID",
             ];
 
-            let header_row = Row::new(headers).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.app_reg.apps_cursor.min(filtered.len() - 1);
+            let cursor = state.app_reg.apps_nav.cursor.min(filtered.len() - 1);
             let activity_unavailable = state.app_reg.activity_note.is_some();
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|app| build_row(app, activity_unavailable, name_w, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.app_reg.apps_view_top,
+                    view_top: &state.app_reg.apps_nav.view_top,
                 },
                 state,
                 theme,
@@ -170,7 +140,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(
@@ -248,10 +218,6 @@ fn build_row<'a>(
     ])
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 /// Pin the selected app and open its sign-in log. Enter and `l` both land
 /// here — an app registration has no deeper "contents" to drill into, its
 /// usage *is* the drill-in.
@@ -259,7 +225,7 @@ fn open_sign_ins(state: &mut AppState) {
     let app = state
         .app_reg
         .filtered_apps()
-        .get(state.app_reg.apps_cursor)
+        .get(state.app_reg.apps_nav.cursor)
         .copied()
         .cloned();
     if let Some(app) = app {
@@ -272,21 +238,14 @@ fn open_sign_ins(state: &mut AppState) {
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = state.app_reg.filtered_apps().len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.app_reg.apps_filter,
-        &mut state.app_reg.apps_filter_active,
-        &mut state.app_reg.apps_cursor,
-    ) {
+    if let Some(consumed) = state.app_reg.apps_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.app_reg.apps_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.app_reg.apps_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.app_reg.apps_filter.reset();
-            state.app_reg.apps_cursor = 0;
-            state.app_reg.apps_filter_active = true;
+            state.app_reg.apps_nav.start_filter();
             true
         }
         Action::OpenSelected | Action::OpenLogs => {
@@ -404,9 +363,9 @@ mod tests {
             app("Contoso Orders API", "aa11-bb22", Some(1)),
             app("Contoso Web Portal", "cc33-dd44", Some(1)),
         ]);
-        state.app_reg.apps_filter = tui_input::Input::default().with_value("orders".into());
+        state.app_reg.apps_nav.filter = tui_input::Input::default().with_value("orders".into());
         assert_eq!(state.app_reg.filtered_apps().len(), 1);
-        state.app_reg.apps_filter = tui_input::Input::default().with_value("CC33".into());
+        state.app_reg.apps_nav.filter = tui_input::Input::default().with_value("CC33".into());
         let hits = state.app_reg.filtered_apps();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display_name, "Contoso Web Portal");

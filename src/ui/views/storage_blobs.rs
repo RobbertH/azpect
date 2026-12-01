@@ -31,7 +31,7 @@ use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Wrap};
 use ratatui::Frame;
 
 use crate::azure::storage::human_bytes;
@@ -58,8 +58,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // indicator lives in the block title.
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.storage.blobs_filter.value();
-    let filter_active = state.storage.blobs_filter_active;
+    let filter_value = state.storage.blobs_nav.filter.value();
+    let filter_active = state.storage.blobs_nav.filter_active;
     let selected = (
         state.storage.selected_account.as_ref(),
         state.storage.selected_container.as_deref(),
@@ -109,41 +109,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let more_error = key
         .as_ref()
         .and_then(|k| state.storage.blobs_more_error.get(k));
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Optional filter input row at the top of the inner area, mirroring the
     // pattern used by the storage-accounts / storage-containers views.
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(key) = key else {
         super::muted_line(frame, body_area, "no container selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.storage.blobs_error.get(&key) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -253,11 +234,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 Cell::from(header("LAST MODIFIED", BlobSortColumn::LastModified)),
                 Cell::from(header("TYPE", BlobSortColumn::BlobType)),
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
 
             // Width the table will give NAME: same constraints, minus the
             // selection symbol. ratatui clips an over-long cell silently, which
@@ -296,23 +273,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.storage.blobs_cursor.min(rows.len() - 1);
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
+            let cursor = state.storage.blobs_nav.cursor.min(rows.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: rows.len(),
-                    view_top: &state.storage.blobs_view_top,
+                    view_top: &state.storage.blobs_nav.view_top,
                 },
                 state,
                 theme,
@@ -320,11 +293,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn format_last_modified(dt: Option<&DateTime<Utc>>) -> String {
@@ -378,12 +347,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .current_blob_listing(&acc_name, &container)
         .is_some_and(|p| p.next_marker.is_some());
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.storage.blobs_filter,
-        &mut state.storage.blobs_filter_active,
-        &mut state.storage.blobs_cursor,
-    ) {
+    if let Some(consumed) = state.storage.blobs_nav.filter_keys(action) {
         return consumed;
     }
 
@@ -400,58 +364,58 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     match action {
         Action::MoveDown => {
             if len > 0 {
-                state.storage.blobs_cursor = (state.storage.blobs_cursor + 1).min(len - 1);
+                state.storage.blobs_nav.cursor = (state.storage.blobs_nav.cursor + 1).min(len - 1);
             }
-            request_more_if_near_end(state, state.storage.blobs_cursor);
+            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
             true
         }
         Action::MoveUp => {
-            state.storage.blobs_cursor = state.storage.blobs_cursor.saturating_sub(1);
+            state.storage.blobs_nav.cursor = state.storage.blobs_nav.cursor.saturating_sub(1);
             true
         }
         Action::HalfPageDown => {
             if len > 0 {
-                state.storage.blobs_cursor = (state.storage.blobs_cursor + HALF_PAGE).min(len - 1);
+                state.storage.blobs_nav.cursor =
+                    (state.storage.blobs_nav.cursor + HALF_PAGE).min(len - 1);
             }
-            request_more_if_near_end(state, state.storage.blobs_cursor);
+            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
             true
         }
         Action::HalfPageUp => {
-            state.storage.blobs_cursor = state.storage.blobs_cursor.saturating_sub(HALF_PAGE);
+            state.storage.blobs_nav.cursor =
+                state.storage.blobs_nav.cursor.saturating_sub(HALF_PAGE);
             true
         }
         Action::GotoTop => {
-            state.storage.blobs_cursor = 0;
+            state.storage.blobs_nav.cursor = 0;
             true
         }
         Action::GotoBottom => {
             if len > 0 {
-                state.storage.blobs_cursor = len - 1;
+                state.storage.blobs_nav.cursor = len - 1;
             }
-            request_more_if_near_end(state, state.storage.blobs_cursor);
+            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
             true
         }
         Action::StartSearch => {
-            state.storage.blobs_filter.reset();
-            state.storage.blobs_cursor = 0;
-            state.storage.blobs_filter_active = true;
+            state.storage.blobs_nav.start_filter();
             true
         }
         Action::CycleSort => {
             state.storage.blobs_sort.cycle_next();
-            state.storage.blobs_cursor = 0;
+            state.storage.blobs_nav.cursor = 0;
             announce_sort(state);
             true
         }
         Action::CycleSortBack => {
             state.storage.blobs_sort.cycle_prev();
-            state.storage.blobs_cursor = 0;
+            state.storage.blobs_nav.cursor = 0;
             announce_sort(state);
             true
         }
         Action::InvertSort => {
             state.storage.blobs_sort.invert();
-            state.storage.blobs_cursor = 0;
+            state.storage.blobs_nav.cursor = 0;
             announce_sort(state);
             true
         }
@@ -493,10 +457,11 @@ enum Target {
 
 fn row_under_cursor(state: &AppState, acc_name: &str, container: &str) -> Option<Target> {
     let rows = state.storage.visible_blob_rows(acc_name, container);
-    rows.get(state.storage.blobs_cursor).map(|row| match row {
-        BlobRow::Folder(p) => Target::Folder(p.to_string()),
-        BlobRow::Blob(b) => Target::Blob(b.name.clone()),
-    })
+    rows.get(state.storage.blobs_nav.cursor)
+        .map(|row| match row {
+            BlobRow::Folder(p) => Target::Folder(p.to_string()),
+            BlobRow::Blob(b) => Target::Blob(b.name.clone()),
+        })
 }
 
 /// Enter the folder `prefix` (a full, `/`-terminated prefix). The filter is
@@ -504,10 +469,10 @@ fn row_under_cursor(state: &AppState, acc_name: &str, container: &str) -> Option
 /// at the top. `after_action` kicks the fetch if the folder isn't cached.
 fn descend(state: &mut AppState, prefix: String) {
     state.storage.blobs_prefix = prefix;
-    state.storage.blobs_cursor = 0;
-    state.storage.blobs_view_top.set(0);
-    state.storage.blobs_filter_active = false;
-    state.storage.blobs_filter.reset();
+    state.storage.blobs_nav.cursor = 0;
+    state.storage.blobs_nav.view_top.set(0);
+    state.storage.blobs_nav.filter_active = false;
+    state.storage.blobs_nav.filter.reset();
 }
 
 /// Climb to the parent folder, landing the cursor on the folder just left
@@ -518,10 +483,10 @@ fn go_up(state: &mut AppState, acc_name: &str, container: &str) -> bool {
         return false;
     };
     let left = std::mem::replace(&mut state.storage.blobs_prefix, parent);
-    state.storage.blobs_filter_active = false;
-    state.storage.blobs_filter.reset();
-    state.storage.blobs_view_top.set(0);
-    state.storage.blobs_cursor = state
+    state.storage.blobs_nav.filter_active = false;
+    state.storage.blobs_nav.filter.reset();
+    state.storage.blobs_nav.view_top.set(0);
+    state.storage.blobs_nav.cursor = state
         .storage
         .visible_blob_rows(acc_name, container)
         .iter()
@@ -554,7 +519,7 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     let container = state.storage.selected_container.clone()?;
     let rows = state.storage.visible_blob_rows(&acc_name, &container);
     let line = rows
-        .get(state.storage.blobs_cursor)
+        .get(state.storage.blobs_nav.cursor)
         .map(|row| format!("{}/{}/{}", acc_name, container, row.full_name()));
     line.or_else(|| {
         let prefix = &state.storage.blobs_prefix;
@@ -702,7 +667,7 @@ mod tests {
     fn slash_opens_filter_input() {
         let mut state = fixture();
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.storage.blobs_filter_active);
+        assert!(state.storage.blobs_nav.filter_active);
     }
 
     #[test]
@@ -711,11 +676,11 @@ mod tests {
         // applying, but focus returns to the body. A second Enter (filter
         // inactive) drills into the highlighted blob.
         let mut state = fixture();
-        state.storage.blobs_filter_active = true;
-        state.storage.blobs_filter = tui_input::Input::default().with_value("foo".to_string());
+        state.storage.blobs_nav.filter_active = true;
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("foo".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
-        assert!(!state.storage.blobs_filter_active);
-        assert_eq!(state.storage.blobs_filter.value(), "foo");
+        assert!(!state.storage.blobs_nav.filter_active);
+        assert_eq!(state.storage.blobs_nav.filter.value(), "foo");
         assert_eq!(state.view, View::StorageBlobs);
     }
 
@@ -724,11 +689,11 @@ mod tests {
         // Esc on an active filter mirrors the storage-accounts view:
         // deactivate AND clear the buffer.
         let mut state = fixture();
-        state.storage.blobs_filter_active = true;
-        state.storage.blobs_filter = tui_input::Input::default().with_value("foo".to_string());
+        state.storage.blobs_nav.filter_active = true;
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("foo".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.storage.blobs_filter_active);
-        assert_eq!(state.storage.blobs_filter.value(), "");
+        assert!(!state.storage.blobs_nav.filter_active);
+        assert_eq!(state.storage.blobs_nav.filter.value(), "");
     }
 
     #[test]
@@ -736,9 +701,9 @@ mod tests {
         // `/foo`, Enter to browse the narrowed list, then Esc clears the
         // filter instead of leaving the view.
         let mut state = fixture();
-        state.storage.blobs_filter = tui_input::Input::default().with_value("foo".to_string());
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("foo".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.storage.blobs_filter.value(), "");
+        assert_eq!(state.storage.blobs_nav.filter.value(), "");
         // With the filter gone and no folder to climb out of, Esc falls
         // through to breadcrumb navigation.
         assert!(!handle(Action::Back, &mut state));
@@ -763,9 +728,9 @@ mod tests {
         );
         insert(&mut state, "img/", page(&[], vec![blob("img/cat.png", 1)]));
         // `/i` narrows the root to `img/` alone; Enter on it descends.
-        state.storage.blobs_filter = tui_input::Input::default().with_value("i".to_string());
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("i".to_string());
         assert_eq!(visible_names(&state), vec!["img/"]);
-        state.storage.blobs_cursor = 0;
+        state.storage.blobs_nav.cursor = 0;
 
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(
@@ -774,9 +739,9 @@ mod tests {
             "folders don't open the preview"
         );
         assert_eq!(state.storage.blobs_prefix, "img/");
-        assert_eq!(state.storage.blobs_cursor, 0);
+        assert_eq!(state.storage.blobs_nav.cursor, 0);
         assert_eq!(
-            state.storage.blobs_filter.value(),
+            state.storage.blobs_nav.filter.value(),
             "",
             "the filter was scoped to the folder we left"
         );
@@ -785,7 +750,7 @@ mod tests {
         assert!(handle(Action::MoveLeft, &mut state));
         assert_eq!(state.storage.blobs_prefix, "");
         assert_eq!(
-            state.storage.blobs_cursor, 1,
+            state.storage.blobs_nav.cursor, 1,
             "climbing out lands on the folder just left"
         );
     }
@@ -808,10 +773,10 @@ mod tests {
     fn right_descends_into_folder_but_not_into_blob() {
         let mut state = fixture();
         insert(&mut state, "", page(&["app/"], vec![blob("a.txt", 1)]));
-        state.storage.blobs_cursor = 1;
+        state.storage.blobs_nav.cursor = 1;
         assert!(!handle(Action::MoveRight, &mut state));
         assert_eq!(state.storage.blobs_prefix, "");
-        state.storage.blobs_cursor = 0;
+        state.storage.blobs_nav.cursor = 0;
         assert!(handle(Action::MoveRight, &mut state));
         assert_eq!(state.storage.blobs_prefix, "app/");
     }
@@ -825,7 +790,7 @@ mod tests {
             page(&["dir/"], vec![blob("dir/file.json", 1)]),
         );
         assert_eq!(yank_text(&state).unwrap(), "acct1/logs/dir/");
-        state.storage.blobs_cursor = 1;
+        state.storage.blobs_nav.cursor = 1;
         assert_eq!(yank_text(&state).unwrap(), "acct1/logs/dir/file.json");
     }
 
@@ -846,7 +811,7 @@ mod tests {
                 ],
             ),
         );
-        state.storage.blobs_filter = tui_input::Input::default().with_value("log".to_string());
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("log".to_string());
         assert_eq!(
             visible_names(&state),
             vec!["catalog/", "2026-logs.txt", "LOGFILE.bin"]
@@ -868,10 +833,11 @@ mod tests {
                 ],
             ),
         );
-        state.storage.blobs_filter = tui_input::Input::default().with_value("alpha".to_string());
+        state.storage.blobs_nav.filter =
+            tui_input::Input::default().with_value("alpha".to_string());
         assert!(handle(Action::GotoBottom, &mut state));
         assert_eq!(
-            state.storage.blobs_cursor, 1,
+            state.storage.blobs_nav.cursor, 1,
             "GotoBottom clamps to filtered len-1, not raw len-1",
         );
     }
@@ -889,8 +855,8 @@ mod tests {
                 vec![blob("alpha", 1), blob("beta", 1), blob("zeta", 1)],
             ),
         );
-        state.storage.blobs_filter = tui_input::Input::default().with_value("zeta".to_string());
-        state.storage.blobs_cursor = 0;
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("zeta".to_string());
+        state.storage.blobs_nav.cursor = 0;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageBlobDetail);
         assert_eq!(state.storage.selected_blob.as_deref(), Some("zeta"));
@@ -907,7 +873,7 @@ mod tests {
             "",
             page(&[], vec![blob("alpha.txt", 1), blob("beta.txt", 1)]),
         );
-        state.storage.blobs_filter = tui_input::Input::default().with_value("al".to_string());
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("al".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(
@@ -1002,7 +968,7 @@ mod tests {
 
         // Within PREFETCH_ROWS of the end counts too.
         state.storage.blobs_fetch_more = false;
-        state.storage.blobs_cursor = 100 - PREFETCH_ROWS - 2;
+        state.storage.blobs_nav.cursor = 100 - PREFETCH_ROWS - 2;
         assert!(handle(Action::MoveDown, &mut state));
         assert!(state.storage.blobs_fetch_more);
 
@@ -1019,7 +985,7 @@ mod tests {
         let mut p = page(&[], vec![blob("alpha", 1)]);
         p.next_marker = Some("tok".into());
         insert(&mut state, "", p);
-        state.storage.blobs_filter = tui_input::Input::default().with_value("zzz".to_string());
+        state.storage.blobs_nav.filter = tui_input::Input::default().with_value("zzz".to_string());
         assert!(handle(Action::MoveDown, &mut state));
         assert!(state.storage.blobs_fetch_more);
     }

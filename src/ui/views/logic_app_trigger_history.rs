@@ -4,9 +4,9 @@
 //! message content ([`View::LogicAppContent`]).
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::widgets::{Block, Borders, Cell, Row};
 use ratatui::Frame;
 
 use super::logic_app_runs::{duration_label, format_time, status_style};
@@ -30,7 +30,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
         super::muted_line(frame, inner, "no logic app selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
@@ -51,7 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     if let Some(err) = state.logic_apps.trigger_history_error.get(&workflow.id) {
         super::error_body(frame, inner, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -84,23 +84,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 Constraint::Min(18),    // RUN
             ];
             let header_row = Row::new(["TIME", "TRIGGER", "STATUS", "FIRED", "DURATION", "RUN"])
-                .style(
-                    Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::BOLD),
-                );
+                .style(theme.table_header());
             let cursor = state.logic_apps.trigger_history_cursor.min(rows.len() - 1);
             let body_rows: Vec<Row> = rows.iter().map(|h| build_row(h, theme)).collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 inner,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: rows.len(),
@@ -112,7 +105,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(h: &'a TriggerHistory, theme: &Theme) -> Row<'a> {
@@ -131,10 +124,6 @@ fn build_row<'a>(h: &'a TriggerHistory, theme: &Theme) -> Row<'a> {
         Cell::from(h.run_name.as_deref().unwrap_or("").to_string())
             .style(Style::default().fg(theme.muted)),
     ])
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// The firing currently under the cursor, if any.

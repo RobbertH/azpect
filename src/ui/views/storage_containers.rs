@@ -13,9 +13,9 @@
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use crate::ui::events::Action;
@@ -38,8 +38,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // Block title shows total count plus a `· N of M ` ratio whenever the
     // filter is narrowing the set, and a `/{filter}` chip when there's a
     // value. Mirrors the storage-accounts view's title layout.
-    let filter_value = state.storage.containers_filter.value();
-    let filter_active = state.storage.containers_filter_active;
+    let filter_value = state.storage.containers_nav.filter.value();
+    let filter_active = state.storage.containers_nav.filter_active;
     let total = state
         .storage
         .selected_account
@@ -52,48 +52,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .as_ref()
         .map(|a| state.storage.filtered_containers(&a.id))
         .unwrap_or_default();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" containers ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Carve off a 1-row strip for the filter input when active.
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(account) = state.storage.selected_account.as_ref() else {
         super::muted_line(frame, body_area, "no storage account selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.storage.containers_error.get(&account.id) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -142,11 +120,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 Cell::from(Line::from("BLOBS").alignment(Alignment::Right)),
                 Cell::from(Line::from("SIZE").alignment(Alignment::Right)),
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
 
             let body_rows: Vec<Row> = filtered
                 .iter()
@@ -170,23 +144,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.storage.containers_cursor.min(filtered.len() - 1);
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
+            let cursor = state.storage.containers_nav.cursor.min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.storage.containers_view_top,
+                    view_top: &state.storage.containers_nav.view_top,
                 },
                 state,
                 theme,
@@ -194,11 +164,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// BLOBS / SIZE cells for one container row. Four states, per row, because
@@ -291,21 +257,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // past the end of what's rendered. Mirrors `storage_accounts::handle`.
     let len = state.storage.filtered_containers(&account_id).len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.storage.containers_filter,
-        &mut state.storage.containers_filter_active,
-        &mut state.storage.containers_cursor,
-    ) {
+    if let Some(consumed) = state.storage.containers_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.containers_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.storage.containers_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.storage.containers_filter.reset();
-            state.storage.containers_cursor = 0;
-            state.storage.containers_filter_active = true;
+            state.storage.containers_nav.start_filter();
             true
         }
         Action::OpenSelected => {
@@ -314,13 +273,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let container_name = state
                 .storage
                 .filtered_containers(&account_id)
-                .get(state.storage.containers_cursor)
+                .get(state.storage.containers_nav.cursor)
                 .map(|c| c.name.clone());
             if let Some(name) = container_name {
                 state.storage.selected_container = Some(name);
                 state.storage.blobs_prefix.clear();
-                state.storage.blobs_cursor = 0;
-                state.storage.blobs_filter = tui_input::Input::default();
+                state.storage.blobs_nav.cursor = 0;
+                state.storage.blobs_nav.filter = tui_input::Input::default();
                 state.view = View::StorageBlobs;
             }
             true
@@ -331,7 +290,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let container_name = state
                 .storage
                 .filtered_containers(&account_id)
-                .get(state.storage.containers_cursor)
+                .get(state.storage.containers_nav.cursor)
                 .map(|c| c.name.clone());
             if let Some(name) = container_name {
                 state
@@ -513,7 +472,7 @@ mod tests {
             .containers
             .insert("/subs/x/rg/y/sa/acct1".into(), vec![container("logs")]);
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.storage.containers_filter_active);
+        assert!(state.storage.containers_nav.filter_active);
     }
 
     #[test]
@@ -525,11 +484,12 @@ mod tests {
             .storage
             .containers
             .insert("/subs/x/rg/y/sa/acct1".into(), vec![container("logs")]);
-        state.storage.containers_filter_active = true;
-        state.storage.containers_filter = tui_input::Input::default().with_value("lo".to_string());
+        state.storage.containers_nav.filter_active = true;
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("lo".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.storage.containers_filter_active);
-        assert_eq!(state.storage.containers_filter.value(), "");
+        assert!(!state.storage.containers_nav.filter_active);
+        assert_eq!(state.storage.containers_nav.filter.value(), "");
     }
 
     #[test]
@@ -541,9 +501,10 @@ mod tests {
             .storage
             .containers
             .insert("/subs/x/rg/y/sa/acct1".into(), vec![container("logs")]);
-        state.storage.containers_filter = tui_input::Input::default().with_value("lo".to_string());
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("lo".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.storage.containers_filter.value(), "");
+        assert_eq!(state.storage.containers_nav.filter.value(), "");
         // With the filter gone, Esc falls through to breadcrumb navigation.
         assert!(!handle(Action::Back, &mut state));
     }
@@ -555,11 +516,12 @@ mod tests {
             .storage
             .containers
             .insert("/subs/x/rg/y/sa/acct1".into(), vec![container("logs")]);
-        state.storage.containers_filter_active = true;
-        state.storage.containers_filter = tui_input::Input::default().with_value("lo".to_string());
+        state.storage.containers_nav.filter_active = true;
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("lo".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
-        assert!(!state.storage.containers_filter_active);
-        assert_eq!(state.storage.containers_filter.value(), "lo");
+        assert!(!state.storage.containers_nav.filter_active);
+        assert_eq!(state.storage.containers_nav.filter.value(), "lo");
         assert_eq!(state.view, View::StorageContainers);
     }
 
@@ -574,7 +536,8 @@ mod tests {
                 container("audit-logs"),
             ],
         );
-        state.storage.containers_filter = tui_input::Input::default().with_value("LOG".to_string());
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("LOG".to_string());
         let names: Vec<&str> = state
             .storage
             .filtered_containers("/subs/x/rg/y/sa/acct1")
@@ -597,14 +560,15 @@ mod tests {
                 container("audit-logs"),
             ],
         );
-        state.storage.containers_filter = tui_input::Input::default().with_value("log".to_string());
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("log".to_string());
         assert!(handle(Action::GotoBottom, &mut state));
         assert_eq!(
-            state.storage.containers_cursor, 1,
+            state.storage.containers_nav.cursor, 1,
             "GotoBottom clamps to filtered len-1, not raw len-1",
         );
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.containers_cursor, 1, "MoveDown clamped");
+        assert_eq!(state.storage.containers_nav.cursor, 1, "MoveDown clamped");
     }
 
     #[test]
@@ -616,9 +580,9 @@ mod tests {
             "/subs/x/rg/y/sa/acct1".into(),
             vec![container("logs"), container("backup"), container("zeta")],
         );
-        state.storage.containers_filter =
+        state.storage.containers_nav.filter =
             tui_input::Input::default().with_value("zeta".to_string());
-        state.storage.containers_cursor = 0;
+        state.storage.containers_nav.cursor = 0;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageBlobs);
         assert_eq!(state.storage.selected_container.as_deref(), Some("zeta"));
@@ -634,7 +598,8 @@ mod tests {
             "/subs/x/rg/y/sa/acct1".into(),
             vec![container("logs"), container("backup")],
         );
-        state.storage.containers_filter = tui_input::Input::default().with_value("lo".to_string());
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("lo".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(
@@ -657,7 +622,8 @@ mod tests {
             "/subs/x/rg/y/sa/acct1".into(),
             vec![container("logs"), container("backup")],
         );
-        state.storage.containers_filter = tui_input::Input::default().with_value("zzz".to_string());
+        state.storage.containers_nav.filter =
+            tui_input::Input::default().with_value("zzz".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(

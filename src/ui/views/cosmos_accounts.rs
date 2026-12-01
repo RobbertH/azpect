@@ -4,9 +4,9 @@
 //! [`View::CosmosDatabases`].
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -21,45 +21,23 @@ const FOOTER_HINT: &str =
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.cosmos.accounts_filter.value();
-    let filter_active = state.cosmos.accounts_filter_active;
+    let filter_value = state.cosmos.accounts_nav.filter.value();
+    let filter_active = state.cosmos.accounts_nav.filter_active;
     let total = state.cosmos.accounts.as_ref().map(|v| v.len());
     let filtered = state.cosmos.filtered_accounts();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" cosmos db (sql/core) ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     if let Some(err) = state.cosmos.accounts_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -118,34 +96,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             widths.push(Constraint::Length(14)); // LOCATION
             headers.push("LOCATION");
 
-            let header_row = Row::new(headers).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.cosmos.accounts_cursor.min(filtered.len() - 1);
+            let cursor = state.cosmos.accounts_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|acc| build_row(acc, state, show_sub_cols, name_w, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.cosmos.accounts_view_top,
+                    view_top: &state.cosmos.accounts_nav.view_top,
                 },
                 state,
                 theme,
@@ -153,7 +123,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(
@@ -195,10 +165,6 @@ fn build_row<'a>(
     Row::new(cells)
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
     match dt {
         Some(d) => d.format("%Y-%m-%d").to_string(),
@@ -209,34 +175,27 @@ fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = state.cosmos.filtered_accounts().len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.cosmos.accounts_filter,
-        &mut state.cosmos.accounts_filter_active,
-        &mut state.cosmos.accounts_cursor,
-    ) {
+    if let Some(consumed) = state.cosmos.accounts_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.cosmos.accounts_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.cosmos.accounts_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.cosmos.accounts_filter.reset();
-            state.cosmos.accounts_cursor = 0;
-            state.cosmos.accounts_filter_active = true;
+            state.cosmos.accounts_nav.start_filter();
             true
         }
         Action::OpenSelected => {
             let account = state
                 .cosmos
                 .filtered_accounts()
-                .get(state.cosmos.accounts_cursor)
+                .get(state.cosmos.accounts_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(account) = account {
                 state.cosmos.selected_account = Some(account);
-                state.cosmos.databases_cursor = 0;
-                state.cosmos.databases_filter = tui_input::Input::default();
+                state.cosmos.databases_nav.cursor = 0;
+                state.cosmos.databases_nav.filter = tui_input::Input::default();
                 state.view = View::CosmosDatabases;
             }
             true

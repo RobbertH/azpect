@@ -12,7 +12,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Wrap};
 use ratatui::Frame;
 
 use super::sql_audit::display_principal;
@@ -58,12 +58,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ));
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Warning line at the top of the window: what is being queried, and how
     // to turn the capability off.
@@ -93,7 +88,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ))
         .wrap(Wrap { trim: false });
         frame.render_widget(p, body_area);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -156,26 +151,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             let header_row = Row::new(vec![
                 "LOGIN", "STATUS", "SINCE", "AGE", "IDLE", "DB", "HOST", "IP", "PROGRAM",
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
             let cursor = sessions.cursor.min(rows.len() - 1);
             let body_rows: Vec<Row> = rows
                 .iter()
                 .zip(logins)
                 .map(|(s, login)| build_row(s, login, now, theme))
                 .collect();
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: rows.len(),
@@ -187,7 +175,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(
@@ -228,10 +216,6 @@ fn build_row<'a>(
         Cell::from(s.ip.as_str()).style(Style::default().fg(theme.muted)),
         Cell::from(s.program.as_str()).style(Style::default().fg(theme.muted)),
     ])
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Yank the selected session line: raw login (plus resolved name), timings,

@@ -42,7 +42,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
         super::muted_line(frame, inner, "no container selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
@@ -86,19 +86,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     } else {
         title_spans.push(Span::styled(" items ", Style::default().fg(theme.fg)));
     }
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     let inner = if filter_active {
         let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
@@ -115,7 +105,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         )))
         .wrap(Wrap { trim: false });
         frame.render_widget(p, inner);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -143,7 +133,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Some(_) => render_items(frame, inner, &filtered, state, theme),
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn render_items(
@@ -216,10 +206,6 @@ fn truncate_line(s: &str, max: usize) -> String {
         let head: String = line.chars().take(max.saturating_sub(1)).collect();
         format!("{head}…")
     }
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {

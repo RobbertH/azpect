@@ -15,7 +15,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Wrap};
 use ratatui::Frame;
 
 use crate::azure::key_vault_logs::AccessWindow;
@@ -186,12 +186,12 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         ));
     }
     let filter_value = audit.principals_filter.value();
-    if audit.principals_filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    super::push_filter_chip(
+        &mut title_spans,
+        audit.principals_filter_active,
+        filter_value,
+        theme,
+    );
     title_spans.push(Span::styled(
         format!("· {} ", audit.window.label()),
         Style::default().fg(theme.fg),
@@ -212,12 +212,7 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         ));
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     let body_area = render_window_input(frame, inner, state, theme);
     let body_area = render_filter_input(frame, body_area, state, theme);
@@ -313,11 +308,7 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                 "DATABASES",
                 "APPS",
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
             let cursor = audit.cursor.min(rows.len() + silent.len() - 1);
             let mut body_rows: Vec<Row> = rows
                 .iter()
@@ -332,15 +323,12 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                     .iter()
                     .map(|u| build_silent_row(u, &window_label, theme)),
             );
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: rows.len() + silent.len(),
@@ -469,12 +457,7 @@ fn render_events(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         ));
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     let body_area = render_window_input(frame, inner, state, theme);
 
@@ -556,22 +539,15 @@ fn render_events(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 "ROWS",
                 "STATEMENT",
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
             let cursor = audit.events_cursor.min(rows.len() - 1);
             let body_rows: Vec<Row> = rows.iter().map(|e| build_event_row(e, theme)).collect();
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: rows.len(),

@@ -4,9 +4,9 @@
 //! utilization sparklines).
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::{col_width, truncate_ellipsis};
@@ -25,11 +25,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let filter_active = state.sql.filter_active;
     let total = state.sql.resources.as_ref().map(|v| v.len());
     let filtered = state.sql.filtered_resources();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(
             " azure sql (pools + databases) ",
@@ -37,32 +33,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     if let Some(err) = state.sql.error.as_deref() {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -139,11 +117,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 }
             }
 
-            let header_row = Row::new(headers).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(headers).style(theme.table_header());
 
             let cursor = state.sql.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
@@ -152,18 +126,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .map(|(r, name)| build_row(r, name, state, &layout, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
@@ -175,7 +145,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// Chosen widths for one render. NAME is mandatory; every other column is
@@ -344,10 +314,6 @@ fn build_row<'a>(
         );
     }
     Row::new(cells)
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {

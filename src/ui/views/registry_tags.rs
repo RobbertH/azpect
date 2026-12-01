@@ -2,9 +2,9 @@
 //! inside the pinned registry. Terminal leaf in the registry chain.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use crate::ui::events::Action;
@@ -16,8 +16,8 @@ const FOOTER_HINT: &str = "j/k move  / filter  Esc back  r refresh  y yank ref  
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.tags_filter.value();
-    let filter_active = state.registry.tags_filter_active;
+    let filter_value = state.registry.tags_nav.filter.value();
+    let filter_active = state.registry.tags_nav.filter_active;
     let registry = state.registry.selected_registry.as_ref();
     let repository = state.registry.selected_repository.as_deref();
     let key = registry
@@ -31,11 +31,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (Some(r), Some(repo)) => state.registry.filtered_tags(&r.id, repo),
         _ => Vec::new(),
     };
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let title_repo = repository.unwrap_or("?");
     let mut title_spans: Vec<Span> = vec![
         Span::styled(
@@ -44,38 +40,20 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(key) = key else {
         super::muted_line(frame, body_area, "no repository selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.registry.tags_error.get(&key) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -101,11 +79,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
         Some(_) => {
             let widths = [Constraint::Min(8)];
-            let header_row = Row::new(vec!["TAG"]).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(vec!["TAG"]).style(theme.table_header());
 
             let body_rows: Vec<Row> = filtered
                 .iter()
@@ -116,23 +90,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.registry.tags_cursor.min(filtered.len() - 1);
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
+            let cursor = state.registry.tags_nav.cursor.min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.registry.tags_view_top,
+                    view_top: &state.registry.tags_nav.view_top,
                 },
                 state,
                 theme,
@@ -140,11 +110,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// Fully-qualified `{login_server}/{repo}:{tag}` for the currently-highlighted
@@ -156,7 +122,7 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     let tag = state
         .registry
         .filtered_tags(&registry.id, repository)
-        .get(state.registry.tags_cursor)
+        .get(state.registry.tags_nav.cursor)
         .map(|t| t.name.clone())?;
     Some(format!(
         "{}/{}:{}",
@@ -182,21 +148,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .filtered_tags(&registry_id, &repository)
         .len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.registry.tags_filter,
-        &mut state.registry.tags_filter_active,
-        &mut state.registry.tags_cursor,
-    ) {
+    if let Some(consumed) = state.registry.tags_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.tags_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.registry.tags_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.registry.tags_filter.reset();
-            state.registry.tags_cursor = 0;
-            state.registry.tags_filter_active = true;
+            state.registry.tags_nav.start_filter();
             true
         }
         // `Enter` is a leaf no-op for now: there's no detail view past tags.

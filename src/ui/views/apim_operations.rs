@@ -5,7 +5,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::{edge_scroll, truncate_ellipsis};
@@ -66,8 +66,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     ]);
     frame.render_widget(header, chunks[0]);
 
-    let filter_value = state.apim.operations_filter.value();
-    let filter_active = state.apim.operations_filter_active;
+    let filter_value = state.apim.operations_nav.filter.value();
+    let filter_active = state.apim.operations_nav.filter_active;
 
     // Title: total count, switching to `N of M` while a filter narrows the
     // list, plus a `/{filter}` chip. Mirrors the APIs view.
@@ -87,18 +87,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled(" routes ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[1]);
-    frame.render_widget(block, chunks[1]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[1], title_spans, theme);
 
     // Optional filter input row at the top of the inner area.
     let (search_area, inner) = if filter_active {
@@ -113,13 +103,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let Some(api_id) = api_id else {
         super::muted_line(frame, inner, "no API selected.", theme);
-        render_footer(frame, chunks[2], theme);
+        super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.apim.operations_error.get(api_id) {
         super::error_body(frame, inner, err, theme);
-        render_footer(frame, chunks[2], theme);
+        super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
         return;
     }
 
@@ -152,7 +142,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(Paragraph::new(column_header(theme)), parts[0]);
             let rows_area = parts[1];
 
-            let cursor = state.apim.operations_cursor.min(filtered.len() - 1);
+            let cursor = state.apim.operations_nav.cursor.min(filtered.len() - 1);
             state.rows.track(
                 crate::ui::state::View::ApimOperations,
                 cursor,
@@ -160,7 +150,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
             let visible = rows_area.height as usize;
             let scroll = edge_scroll(
-                &state.apim.operations_view_top,
+                &state.apim.operations_nav.view_top,
                 cursor,
                 filtered.len(),
                 visible,
@@ -226,7 +216,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[2], theme);
+    super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
 }
 
 /// Column-header row, aligned to the same widths the data rows use (including
@@ -288,10 +278,6 @@ fn service_url_for(state: &AppState, api_id: &str) -> Option<String> {
         .and_then(|a| a.service_url.clone())
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let Some(api_id) = state.apim.selected_api_id.clone() else {
         return false;
@@ -300,30 +286,23 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // the end of what's rendered. Mirrors `apim_apis::handle`.
     let len = state.apim.filtered_operations(&api_id).len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.apim.operations_filter,
-        &mut state.apim.operations_filter_active,
-        &mut state.apim.operations_cursor,
-    ) {
+    if let Some(consumed) = state.apim.operations_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
         Action::StartSearch => {
-            state.apim.operations_filter.reset();
-            state.apim.operations_cursor = 0;
-            state.apim.operations_filter_active = true;
+            state.apim.operations_nav.start_filter();
             true
         }
-        _ if super::move_cursor(action, &mut state.apim.operations_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.apim.operations_nav.cursor, len) => true,
         Action::OpenSelected => {
             // Resolve via the filtered slice so the cursor's row matches what
             // the user actually sees on screen.
             let op_id = state
                 .apim
                 .filtered_operations(&api_id)
-                .get(state.apim.operations_cursor)
+                .get(state.apim.operations_nav.cursor)
                 .map(|op| op.id.clone());
             if let Some(op_id) = op_id {
                 state.apim.selected_operation_id = Some(op_id);
@@ -465,24 +444,25 @@ mod tests {
     fn slash_opens_filter_input() {
         let mut state = three_ops();
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.apim.operations_filter_active);
+        assert!(state.apim.operations_nav.filter_active);
     }
 
     #[test]
     fn esc_in_filter_clears_buffer() {
         let mut state = three_ops();
-        state.apim.operations_filter_active = true;
-        state.apim.operations_filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.operations_nav.filter_active = true;
+        state.apim.operations_nav.filter =
+            tui_input::Input::default().with_value("pay".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.apim.operations_filter_active);
-        assert_eq!(state.apim.operations_filter.value(), "");
+        assert!(!state.apim.operations_nav.filter_active);
+        assert_eq!(state.apim.operations_nav.filter.value(), "");
     }
 
     #[test]
     fn filter_matches_name_url_and_method() {
         let mut state = three_ops();
         // url-template match
-        state.apim.operations_filter =
+        state.apim.operations_nav.filter =
             tui_input::Input::default().with_value("catalog".to_string());
         let names: Vec<&str> = state
             .apim
@@ -492,7 +472,8 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Remove catalog item"]);
         // method match (case-insensitive)
-        state.apim.operations_filter = tui_input::Input::default().with_value("post".to_string());
+        state.apim.operations_nav.filter =
+            tui_input::Input::default().with_value("post".to_string());
         let names: Vec<&str> = state
             .apim
             .filtered_operations("/svc/myapim/apis/echo")
@@ -505,11 +486,12 @@ mod tests {
     #[test]
     fn navigation_and_open_use_filtered_slice() {
         let mut state = three_ops();
-        state.apim.operations_filter = tui_input::Input::default().with_value("pay".to_string());
-        state.apim.operations_cursor = 0;
+        state.apim.operations_nav.filter =
+            tui_input::Input::default().with_value("pay".to_string());
+        state.apim.operations_nav.cursor = 0;
         // Only one match → GotoBottom clamps to filtered len-1 == 0.
         assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.apim.operations_cursor, 0);
+        assert_eq!(state.apim.operations_nav.cursor, 0);
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::ApimPolicy);
         assert_eq!(
@@ -525,7 +507,8 @@ mod tests {
         let backend = TestBackend::new(120, 12);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = three_ops();
-        state.apim.operations_filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.operations_nav.filter =
+            tui_input::Input::default().with_value("pay".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(buf.contains("/pay"), "title chip should show /pay: {buf}");

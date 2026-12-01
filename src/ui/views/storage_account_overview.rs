@@ -39,7 +39,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
         super::muted_line(frame, inner, "no storage account selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
@@ -78,7 +78,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.critical),
         )));
         frame.render_widget(p, inner);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -89,12 +89,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             "press r to load stats."
         };
         super::muted_line(frame, inner, msg, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     render_body(frame, inner, account.name.as_str(), stats, theme);
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// Lay out the four service tiles plus the header / footer copy.
@@ -248,10 +248,6 @@ fn render_tile(frame: &mut Frame, area: Rect, title: &str, rows: &[(&str, String
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 /// `YYYY-MM-DD HH:MM UTC`. Compact enough to fit comfortably in the block
 /// title strip on a 60-col terminal while still naming the timezone.
 fn format_as_of(ts: &DateTime<Utc>) -> String {
@@ -327,16 +323,16 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     match action {
         Action::OpenSelected => {
             if state.storage.selected_account.is_some() {
-                state.storage.containers_cursor = 0;
-                state.storage.containers_filter = tui_input::Input::default();
+                state.storage.containers_nav.cursor = 0;
+                state.storage.containers_nav.filter = tui_input::Input::default();
                 state.view = View::StorageContainers;
             }
             true
         }
         Action::OpenQueues => {
             if state.storage.selected_account.is_some() {
-                state.storage.queues_cursor = 0;
-                state.storage.queues_filter = tui_input::Input::default();
+                state.storage.queues_nav.cursor = 0;
+                state.storage.queues_nav.filter = tui_input::Input::default();
                 state.view = View::StorageQueues;
             }
             true
@@ -533,7 +529,7 @@ mod tests {
     #[test]
     fn enter_drills_into_containers() {
         let mut state = fixture();
-        state.storage.containers_filter =
+        state.storage.containers_nav.filter =
             tui_input::Input::default().with_value("stale".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageContainers);
@@ -546,18 +542,19 @@ mod tests {
             Some("myacct"),
         );
         // Drilling in must not carry a stale containers filter along.
-        assert_eq!(state.storage.containers_filter.value(), "");
+        assert_eq!(state.storage.containers_nav.filter.value(), "");
     }
 
     #[test]
     fn shift_q_drills_into_queues() {
         let mut state = fixture();
-        state.storage.queues_filter = tui_input::Input::default().with_value("stale".to_string());
-        state.storage.queues_cursor = 4;
+        state.storage.queues_nav.filter =
+            tui_input::Input::default().with_value("stale".to_string());
+        state.storage.queues_nav.cursor = 4;
         assert!(handle(Action::OpenQueues, &mut state));
         assert_eq!(state.view, View::StorageQueues);
-        assert_eq!(state.storage.queues_filter.value(), "");
-        assert_eq!(state.storage.queues_cursor, 0);
+        assert_eq!(state.storage.queues_nav.filter.value(), "");
+        assert_eq!(state.storage.queues_nav.cursor, 0);
     }
 
     #[test]

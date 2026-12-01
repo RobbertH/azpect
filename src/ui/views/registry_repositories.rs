@@ -4,9 +4,9 @@
 //! the repository name and opens [`View::RegistryTags`].
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::detail::format_count;
@@ -21,8 +21,8 @@ const FOOTER_HINT: &str =
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.repositories_filter.value();
-    let filter_active = state.registry.repositories_filter_active;
+    let filter_value = state.registry.repositories_nav.filter.value();
+    let filter_active = state.registry.repositories_nav.filter_active;
     let total = state
         .registry
         .selected_registry
@@ -35,21 +35,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .as_ref()
         .map(|r| state.registry.filtered_repositories(&r.id))
         .unwrap_or_default();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" repositories ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
     // Say why the activity columns are blank rather than leave bare dashes.
     if let Some(note) = state
         .registry
@@ -59,32 +50,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     {
         title_spans.push(Span::styled(note, Style::default().fg(theme.client_error)));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(registry) = state.registry.selected_registry.as_ref() else {
         super::muted_line(frame, body_area, "no registry selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.registry.repositories_error.get(&registry.id) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -125,11 +103,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 format!("PUSHES {window}"),
                 "LAST PULL".to_string(),
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
 
             let now = chrono::Utc::now();
             let body_rows: Vec<Row> = filtered
@@ -142,23 +116,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.registry.repositories_cursor.min(filtered.len() - 1);
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
+            let cursor = state
+                .registry
+                .repositories_nav
+                .cursor
+                .min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.registry.repositories_view_top,
+                    view_top: &state.registry.repositories_nav.view_top,
                 },
                 state,
                 theme,
@@ -166,7 +140,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// PULLS / PUSHES / LAST PULL for one repository. A repository missing from
@@ -222,10 +196,6 @@ fn activity_note(state: &AppState, registry_id: &str) -> Option<String> {
     }
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let Some(registry_id) = state
         .registry
@@ -237,33 +207,26 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     };
     let len = state.registry.filtered_repositories(&registry_id).len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.registry.repositories_filter,
-        &mut state.registry.repositories_filter_active,
-        &mut state.registry.repositories_cursor,
-    ) {
+    if let Some(consumed) = state.registry.repositories_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.repositories_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.registry.repositories_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.registry.repositories_filter.reset();
-            state.registry.repositories_cursor = 0;
-            state.registry.repositories_filter_active = true;
+            state.registry.repositories_nav.start_filter();
             true
         }
         Action::OpenSelected => {
             let repo = state
                 .registry
                 .filtered_repositories(&registry_id)
-                .get(state.registry.repositories_cursor)
+                .get(state.registry.repositories_nav.cursor)
                 .map(|r| r.name.clone());
             if let Some(name) = repo {
                 state.registry.selected_repository = Some(name);
-                state.registry.tags_cursor = 0;
-                state.registry.tags_filter = tui_input::Input::default();
+                state.registry.tags_nav.cursor = 0;
+                state.registry.tags_nav.filter = tui_input::Input::default();
                 state.view = View::RegistryTags;
             }
             true
@@ -274,7 +237,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let repo = state
                 .registry
                 .filtered_repositories(&registry_id)
-                .get(state.registry.repositories_cursor)
+                .get(state.registry.repositories_nav.cursor)
                 .map(|r| r.name.clone());
             if let Some(name) = repo {
                 state

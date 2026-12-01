@@ -860,8 +860,10 @@ async fn event_loop(
                         state.storage.accounts_error = None;
                         // Clamp cursor if the previous list was longer than the
                         // freshly-fetched one (e.g. user switched subscription).
-                        if !accounts.is_empty() && state.storage.accounts_cursor >= accounts.len() {
-                            state.storage.accounts_cursor = accounts.len() - 1;
+                        if !accounts.is_empty()
+                            && state.storage.accounts_nav.cursor >= accounts.len()
+                        {
+                            state.storage.accounts_nav.cursor = accounts.len() - 1;
                         }
                         state.storage.accounts = Some(accounts);
                     }
@@ -989,8 +991,8 @@ async fn event_loop(
                 match result {
                     Ok(rows) => {
                         state.registry.registries_error = None;
-                        if !rows.is_empty() && state.registry.registries_cursor >= rows.len() {
-                            state.registry.registries_cursor = rows.len() - 1;
+                        if !rows.is_empty() && state.registry.registries_nav.cursor >= rows.len() {
+                            state.registry.registries_nav.cursor = rows.len() - 1;
                         }
                         state.registry.registries = Some(rows);
                         // The PULLS column loads per registry — kick the
@@ -1115,8 +1117,8 @@ async fn event_loop(
                 match result {
                     Ok(rows) => {
                         state.logic_apps.workflows_error = None;
-                        if !rows.is_empty() && state.logic_apps.workflows_cursor >= rows.len() {
-                            state.logic_apps.workflows_cursor = rows.len() - 1;
+                        if !rows.is_empty() && state.logic_apps.workflows_nav.cursor >= rows.len() {
+                            state.logic_apps.workflows_nav.cursor = rows.len() - 1;
                         }
                         state.logic_apps.workflows = Some(rows);
                     }
@@ -1199,8 +1201,8 @@ async fn event_loop(
                 match result {
                     Ok(rows) => {
                         state.cosmos.accounts_error = None;
-                        if !rows.is_empty() && state.cosmos.accounts_cursor >= rows.len() {
-                            state.cosmos.accounts_cursor = rows.len() - 1;
+                        if !rows.is_empty() && state.cosmos.accounts_nav.cursor >= rows.len() {
+                            state.cosmos.accounts_nav.cursor = rows.len() - 1;
                         }
                         state.cosmos.accounts = Some(rows);
                     }
@@ -1305,8 +1307,8 @@ async fn event_loop(
                 match result {
                     Ok(rows) => {
                         state.key_vault.vaults_error = None;
-                        if !rows.is_empty() && state.key_vault.vaults_cursor >= rows.len() {
-                            state.key_vault.vaults_cursor = rows.len() - 1;
+                        if !rows.is_empty() && state.key_vault.vaults_nav.cursor >= rows.len() {
+                            state.key_vault.vaults_nav.cursor = rows.len() - 1;
                         }
                         state.key_vault.vaults = Some(rows);
                     }
@@ -1355,8 +1357,9 @@ async fn event_loop(
                     Ok(list) => {
                         state.app_reg.apps_error = None;
                         state.app_reg.activity_note = list.activity_note;
-                        if !list.apps.is_empty() && state.app_reg.apps_cursor >= list.apps.len() {
-                            state.app_reg.apps_cursor = list.apps.len() - 1;
+                        if !list.apps.is_empty() && state.app_reg.apps_nav.cursor >= list.apps.len()
+                        {
+                            state.app_reg.apps_nav.cursor = list.apps.len() - 1;
                         }
                         state.app_reg.apps = Some(list.apps);
                     }
@@ -1516,8 +1519,9 @@ async fn event_loop(
                 match result {
                     Ok(rows) => {
                         state.service_bus.namespaces_error = None;
-                        if !rows.is_empty() && state.service_bus.namespaces_cursor >= rows.len() {
-                            state.service_bus.namespaces_cursor = rows.len() - 1;
+                        if !rows.is_empty() && state.service_bus.namespaces_nav.cursor >= rows.len()
+                        {
+                            state.service_bus.namespaces_nav.cursor = rows.len() - 1;
                         }
                         state.service_bus.namespaces = Some(rows);
                     }
@@ -2519,7 +2523,7 @@ fn open_key_vault_secret_modal(
     let Some(name) = state
         .key_vault
         .filtered_items(&vault.id)
-        .get(state.key_vault.items_cursor)
+        .get(state.key_vault.items_nav.cursor)
         .map(|i| i.name.clone())
     else {
         return;
@@ -2629,8 +2633,8 @@ fn open_key_vault_ref_from_env_var(
 
     state.key_vault.selected_vault = Some(vault.clone());
     state.key_vault.items_kind = ItemKind::Secret;
-    state.key_vault.items_cursor = 0;
-    state.key_vault.items_filter = tui_input::Input::default();
+    state.key_vault.items_nav.cursor = 0;
+    state.key_vault.items_nav.filter = tui_input::Input::default();
     state.key_vault.secret_modal = Some(SecretModal {
         vault_id: vault.id.clone(),
         name: parsed.secret_name.clone(),
@@ -2950,7 +2954,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::StorageAccounts => state
             .storage
             .filtered_accounts()
-            .get(state.storage.accounts_cursor)
+            .get(state.storage.accounts_nav.cursor)
             .map(|a| format!("{PORTAL_BASE}{}", a.id)),
         View::StorageAccountOverview
         // The access log's portal counterpart is the account's diagnostics /
@@ -2964,7 +2968,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
             match state
                 .storage
                 .filtered_containers(&a.id)
-                .get(state.storage.containers_cursor)
+                .get(state.storage.containers_nav.cursor)
             {
                 Some(c) => storage_container_blade_url(&a.id, &c.name),
                 None => format!("{PORTAL_BASE}{}/containersList", a.id),
@@ -3005,7 +3009,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::Registries => state
             .registry
             .filtered_registries()
-            .get(state.registry.registries_cursor)
+            .get(state.registry.registries_nav.cursor)
             .map(|r| format!("{PORTAL_BASE}{}/repository", r.id)),
         // With a repository highlighted / pinned, open *that* repository's
         // blade (tag list) rather than the registry-wide repository list.
@@ -3013,7 +3017,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
             match state
                 .registry
                 .filtered_repositories(&r.id)
-                .get(state.registry.repositories_cursor)
+                .get(state.registry.repositories_nav.cursor)
             {
                 Some(repo) => registry_repository_blade_url(&r.id, &repo.name),
                 None => format!("{PORTAL_BASE}{}/repository", r.id),
@@ -3037,7 +3041,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::LogicApps => state
             .logic_apps
             .filtered_workflows()
-            .get(state.logic_apps.workflows_cursor)
+            .get(state.logic_apps.workflows_nav.cursor)
             .map(|w| format!("{PORTAL_BASE}{}", w.id)),
         // Run-centric views open the workflow's "Runs history" blade — the
         // portal's counterpart of what the TUI is paging through. (A single
@@ -3057,7 +3061,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::CosmosAccounts => state
             .cosmos
             .filtered_accounts()
-            .get(state.cosmos.accounts_cursor)
+            .get(state.cosmos.accounts_nav.cursor)
             .map(|a| format!("{PORTAL_BASE}{}", a.id)),
         View::CosmosDatabases | View::CosmosContainers | View::CosmosItem => state
             .cosmos
@@ -3071,7 +3075,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::KeyVaults => state
             .key_vault
             .filtered_vaults()
-            .get(state.key_vault.vaults_cursor)
+            .get(state.key_vault.vaults_nav.cursor)
             .map(|v| format!("{PORTAL_BASE}{}", v.id)),
         // The items view opens the pane it is showing — Secrets or
         // Certificates — not the vault overview.
@@ -3096,14 +3100,14 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::ServiceBusNamespaces => state
             .service_bus
             .filtered_namespaces()
-            .get(state.service_bus.namespaces_cursor)
+            .get(state.service_bus.namespaces_nav.cursor)
             .map(|n| format!("{PORTAL_BASE}{}", n.id)),
         // Queues / topics / subscriptions are ARM resources with their own
         // portal blades, so the highlighted row opens directly; with nothing
         // highlighted, fall back to the namespace's Queues / Topics list.
         View::ServiceBusEntities => state.service_bus.selected_namespace.as_ref().map(|n| {
             use crate::azure::service_bus::EntityKind;
-            let cursor = state.service_bus.entities_cursor;
+            let cursor = state.service_bus.entities_nav.cursor;
             let row_id = match state.service_bus.entity_kind {
                 EntityKind::Queue => state
                     .service_bus
@@ -3134,7 +3138,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
             match state
                 .service_bus
                 .filtered_subscriptions(&n.id, topic)
-                .get(state.service_bus.subscriptions_cursor)
+                .get(state.service_bus.subscriptions_nav.cursor)
             {
                 Some(sub) => format!("{PORTAL_BASE}{}", sub.id),
                 None => format!("{PORTAL_BASE}{}/topics/{topic}", n.id),
@@ -3184,7 +3188,7 @@ fn portal_url_for(state: &AppState) -> Option<String> {
         View::AppRegistrations => state
             .app_reg
             .filtered_apps()
-            .get(state.app_reg.apps_cursor)
+            .get(state.app_reg.apps_nav.cursor)
             .map(|a| app_registration_blade_url(&a.app_id)),
         // The sign-in view's portal counterpart is the app's "Sign-in logs"
         // side nav; the overview blade is the stable entry point.
@@ -3320,7 +3324,7 @@ fn yank_target(state: &AppState) -> Option<String> {
             state
                 .apim
                 .filtered_apis(&r.id)
-                .get(state.apim.apis_cursor)
+                .get(state.apim.apis_nav.cursor)
                 .map(|api| api.id.clone())
         }),
         View::ApimOperations => state.apim.selected_api_id.as_deref().and_then(|api_id| {
@@ -3328,7 +3332,7 @@ fn yank_target(state: &AppState) -> Option<String> {
             state
                 .apim
                 .filtered_operations(api_id)
-                .get(state.apim.operations_cursor)
+                .get(state.apim.operations_nav.cursor)
                 .map(|op| op.id.clone())
         }),
         View::ApimPolicy => crate::ui::views::apim_policy::yank_text(state)
@@ -3345,7 +3349,7 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::StorageAccounts => state
             .storage
             .filtered_accounts()
-            .get(state.storage.accounts_cursor)
+            .get(state.storage.accounts_nav.cursor)
             .map(|a| a.id.clone()),
         View::StorageAccountOverview => state
             .storage
@@ -3357,7 +3361,7 @@ fn yank_target(state: &AppState) -> Option<String> {
             state
                 .storage
                 .filtered_containers(&acc.id)
-                .get(state.storage.containers_cursor)
+                .get(state.storage.containers_nav.cursor)
                 .map(|c| format!("{}/{}", acc.name, c.name))
         }
         View::StorageBlobs => crate::ui::views::storage_blobs::yank_text(state),
@@ -3380,14 +3384,14 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::Registries => state
             .registry
             .filtered_registries()
-            .get(state.registry.registries_cursor)
+            .get(state.registry.registries_nav.cursor)
             .map(|r| r.id.clone()),
         View::RegistryRepositories => {
             let registry = state.registry.selected_registry.as_ref()?;
             state
                 .registry
                 .filtered_repositories(&registry.id)
-                .get(state.registry.repositories_cursor)
+                .get(state.registry.repositories_nav.cursor)
                 .map(|r| format!("{}/{}", registry.login_server_or_default(), r.name))
         }
         View::RegistryTags => crate::ui::views::registry_tags::yank_text(state).or_else(|| {
@@ -3406,7 +3410,7 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::LogicApps => state
             .logic_apps
             .filtered_workflows()
-            .get(state.logic_apps.workflows_cursor)
+            .get(state.logic_apps.workflows_nav.cursor)
             .map(|w| w.id.clone()),
         View::LogicAppRuns => crate::ui::views::logic_app_runs::selected_run(state).map(|r| r.name),
         View::LogicAppTriggerHistory => {
@@ -3426,14 +3430,14 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::CosmosAccounts => state
             .cosmos
             .filtered_accounts()
-            .get(state.cosmos.accounts_cursor)
+            .get(state.cosmos.accounts_nav.cursor)
             .map(|a| a.id.clone()),
         View::CosmosDatabases => {
             let account = state.cosmos.selected_account.as_ref()?;
             state
                 .cosmos
                 .filtered_databases(&account.id)
-                .get(state.cosmos.databases_cursor)
+                .get(state.cosmos.databases_nav.cursor)
                 .map(|d| format!("{}/{}", account.name, d.name))
         }
         View::CosmosContainers => {
@@ -3442,7 +3446,7 @@ fn yank_target(state: &AppState) -> Option<String> {
             state
                 .cosmos
                 .filtered_containers(&account.id, db)
-                .get(state.cosmos.containers_cursor)
+                .get(state.cosmos.containers_nav.cursor)
                 .map(|c| format!("{}/{}/{}", account.name, db, c.name))
         }
         View::CosmosItem => crate::ui::views::cosmos_item::yank_text(state).or_else(|| {
@@ -3454,7 +3458,7 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::KeyVaults => state
             .key_vault
             .filtered_vaults()
-            .get(state.key_vault.vaults_cursor)
+            .get(state.key_vault.vaults_nav.cursor)
             .map(|v| v.id.clone()),
         View::KeyVaultItems => crate::ui::views::key_vault_items::yank_text(state).or_else(|| {
             let vault = state.key_vault.selected_vault.as_ref()?;
@@ -3466,7 +3470,7 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::AppRegistrations => state
             .app_reg
             .filtered_apps()
-            .get(state.app_reg.apps_cursor)
+            .get(state.app_reg.apps_nav.cursor)
             .map(|a| a.app_id.clone()),
         View::AppRegistrationSignIns => {
             crate::ui::views::app_registration_sign_ins::yank_text(state)
@@ -3474,7 +3478,7 @@ fn yank_target(state: &AppState) -> Option<String> {
         View::ServiceBusNamespaces => state
             .service_bus
             .filtered_namespaces()
-            .get(state.service_bus.namespaces_cursor)
+            .get(state.service_bus.namespaces_nav.cursor)
             .map(|n| n.id.clone()),
         View::ServiceBusEntities => {
             let ns = state.service_bus.selected_namespace.as_ref()?;
@@ -3487,7 +3491,7 @@ fn yank_target(state: &AppState) -> Option<String> {
             state
                 .service_bus
                 .filtered_subscriptions(&ns.id, topic)
-                .get(state.service_bus.subscriptions_cursor)
+                .get(state.service_bus.subscriptions_nav.cursor)
                 .map(|s| format!("{}/{}/{}", ns.name, topic, s.name))
         }
         // Azure SQL: yank the highlighted/pinned resource's ARM id.
@@ -7002,7 +7006,7 @@ fn start_storage_container_size_walk(
         listed.iter().map(|c| c.name.clone()).collect()
     } else {
         listed
-            .get(state.storage.containers_cursor)
+            .get(state.storage.containers_nav.cursor)
             .map(|c| vec![c.name.clone()])
             .unwrap_or_default()
     };
@@ -7188,13 +7192,13 @@ fn blobs_cursor_anchor(state: &AppState, key: &str) -> Option<String> {
         container,
         &state.storage.blobs_prefix,
     );
-    if current != key || state.storage.blobs_cursor == 0 {
+    if current != key || state.storage.blobs_nav.cursor == 0 {
         return None;
     }
     state
         .storage
         .visible_blob_rows(&acc.name, container)
-        .get(state.storage.blobs_cursor)
+        .get(state.storage.blobs_nav.cursor)
         .map(|row| row.full_name().to_string())
 }
 
@@ -7215,12 +7219,13 @@ fn restore_blobs_cursor(state: &mut AppState, name: &str) {
     else {
         return;
     };
-    let shift = index.saturating_sub(state.storage.blobs_cursor);
-    state.storage.blobs_cursor = index;
+    let shift = index.saturating_sub(state.storage.blobs_nav.cursor);
+    state.storage.blobs_nav.cursor = index;
     state
         .storage
-        .blobs_view_top
-        .set(state.storage.blobs_view_top.get() + shift);
+        .blobs_nav
+        .view_top
+        .set(state.storage.blobs_nav.view_top.get() + shift);
 }
 
 /// Fetch the next page of the folder on screen while its listing is partial
@@ -8550,7 +8555,7 @@ mod tests {
 
         // Cursor on `c.txt`; the next page brings a folder that sorts after it
         // by name but belongs above every blob.
-        state.storage.blobs_cursor = 2;
+        state.storage.blobs_nav.cursor = 2;
         apply_storage_blobs_page(
             &mut state,
             key.clone(),
@@ -8568,7 +8573,7 @@ mod tests {
             .map(|r| r.full_name().to_string())
             .collect();
         assert_eq!(rows, ["a-dir/", "z-dir/", "b.txt", "c.txt", "d.txt"]);
-        assert_eq!(rows[state.storage.blobs_cursor], "c.txt");
+        assert_eq!(rows[state.storage.blobs_nav.cursor], "c.txt");
 
         // Complete listing: nothing further is requested.
         auto_continue_storage_blobs(&mut state, &auth, &tx);
@@ -8644,7 +8649,7 @@ mod tests {
         );
 
         // Into the wide day folder: 1200 blobs, first page is 1000.
-        state.storage.blobs_cursor = 2;
+        state.storage.blobs_nav.cursor = 2;
         apply_action(Action::OpenSelected, &mut state, &auth, &tx);
         recv_blobs_page(&mut state, &mut rx);
         let day = key("events/2026/06/09/");
@@ -8666,7 +8671,7 @@ mod tests {
         // `h` climbs back out onto the folder we came from, served from cache.
         apply_action(Action::MoveLeft, &mut state, &auth, &tx);
         assert_eq!(state.storage.blobs_prefix, "events/2026/06/");
-        assert_eq!(state.storage.blobs_cursor, 2);
+        assert_eq!(state.storage.blobs_nav.cursor, 2);
         assert!(rx.try_recv().is_err(), "parent listing is cached");
     }
 
@@ -10562,7 +10567,7 @@ mod tests {
                 has_immutability_policy: None,
             }],
         );
-        state.storage.containers_cursor = 0;
+        state.storage.containers_nav.cursor = 0;
         let url = portal_url_for(&state).unwrap();
         assert!(
             url.contains("Microsoft_Azure_Storage/ContainerMenuBlade"),
@@ -11178,7 +11183,10 @@ mod tests {
             row_range_yank(&mut rig.state),
             Some(format!("{}\n{}", ids[1], ids[2]))
         );
-        assert_eq!(rig.state.storage.accounts_cursor, 2, "cursor is restored");
+        assert_eq!(
+            rig.state.storage.accounts_nav.cursor, 2,
+            "cursor is restored"
+        );
 
         // Selecting upwards past the anchor still yanks top to bottom.
         rig.typed("kk");
@@ -11198,7 +11206,7 @@ mod tests {
 
         // The view's own `/` filter is untouched by the shared fallback.
         rig.typed("V/");
-        assert!(rig.state.storage.accounts_filter_active);
+        assert!(rig.state.storage.accounts_nav.filter_active);
         assert!(!rig.state.rows.search_active);
         rig.typed("x");
         assert_eq!(rig.state.rows.selection(), None, "filtering drops it");

@@ -3,9 +3,9 @@
 //! into `state.storage.selected_account` and opens [`View::StorageContainers`].
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use crate::azure::storage::StorageAccount;
@@ -49,46 +49,24 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // Block title shows total count plus a `· N of M ` ratio whenever the
     // filter is narrowing the set, and a `/{filter}` chip when there's a
     // value. Mirrors the resource list view's title layout.
-    let filter_value = state.storage.accounts_filter.value();
-    let filter_active = state.storage.accounts_filter_active;
+    let filter_value = state.storage.accounts_nav.filter.value();
+    let filter_active = state.storage.accounts_nav.filter_active;
     let total = state.storage.accounts.as_ref().map(|v| v.len());
     let filtered = state.storage.filtered_accounts();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" storage accounts ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Carve off a 1-row strip for the filter input when active.
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     if let Some(err) = state.storage.accounts_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -139,34 +117,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let widths: Vec<Constraint> = visible.iter().map(|c| c.constraint()).collect();
             let header_row = Row::new(visible.iter().map(|c| c.header()).collect::<Vec<_>>())
-                .style(
-                    Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::BOLD),
-                );
+                .style(theme.table_header());
 
-            let cursor = state.storage.accounts_cursor.min(filtered.len() - 1);
+            let cursor = state.storage.accounts_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|account| account_row(account, state, &visible, wide, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.storage.accounts_view_top,
+                    view_top: &state.storage.accounts_nav.view_top,
                 },
                 state,
                 theme,
@@ -174,7 +144,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// Which columns the storage accounts table is currently rendering. The set
@@ -360,30 +330,19 @@ fn account_row<'a>(
     )
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     // Navigation operates on the filtered slice so the cursor never points
     // past the end of what's rendered. `len` mirrors the visible list.
     let len = state.storage.filtered_accounts().len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.storage.accounts_filter,
-        &mut state.storage.accounts_filter_active,
-        &mut state.storage.accounts_cursor,
-    ) {
+    if let Some(consumed) = state.storage.accounts_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.accounts_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.storage.accounts_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.storage.accounts_filter.reset();
-            state.storage.accounts_cursor = 0;
-            state.storage.accounts_filter_active = true;
+            state.storage.accounts_nav.start_filter();
             true
         }
         Action::OpenSelected => {
@@ -392,13 +351,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let account = state
                 .storage
                 .filtered_accounts()
-                .get(state.storage.accounts_cursor)
+                .get(state.storage.accounts_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(account) = account {
                 state.storage.selected_account = Some(account);
-                state.storage.containers_cursor = 0;
-                state.storage.containers_filter = tui_input::Input::default();
+                state.storage.containers_nav.cursor = 0;
+                state.storage.containers_nav.filter = tui_input::Input::default();
                 // Drill into the per-account overview panel first; Enter from
                 // there opens the containers list. See `View::StorageAccountOverview`.
                 state.view = View::StorageAccountOverview;
@@ -410,7 +369,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let account = state
                 .storage
                 .filtered_accounts()
-                .get(state.storage.accounts_cursor)
+                .get(state.storage.accounts_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(account) = account {
@@ -881,7 +840,7 @@ mod tests {
         let mut state = fixture();
         let acct = account("acct1");
         state.storage.accounts = Some(vec![acct.clone()]);
-        state.storage.containers_filter =
+        state.storage.containers_nav.filter =
             tui_input::Input::default().with_value("stale".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageAccountOverview);
@@ -894,7 +853,7 @@ mod tests {
             Some("acct1")
         );
         // Drilling in must not carry a stale containers filter along.
-        assert_eq!(state.storage.containers_filter.value(), "");
+        assert_eq!(state.storage.containers_nav.filter.value(), "");
     }
 
     #[test]
@@ -902,11 +861,11 @@ mod tests {
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("a"), account("b")]);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.accounts_cursor, 1);
+        assert_eq!(state.storage.accounts_nav.cursor, 1);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.accounts_cursor, 1, "clamped to last row");
+        assert_eq!(state.storage.accounts_nav.cursor, 1, "clamped to last row");
         assert!(handle(Action::GotoTop, &mut state));
-        assert_eq!(state.storage.accounts_cursor, 0);
+        assert_eq!(state.storage.accounts_nav.cursor, 0);
     }
 
     #[test]
@@ -914,7 +873,7 @@ mod tests {
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("acct1")]);
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.storage.accounts_filter_active);
+        assert!(state.storage.accounts_nav.filter_active);
     }
 
     #[test]
@@ -923,11 +882,12 @@ mod tests {
         // clear the buffer so the next `/` starts fresh.
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("acct1")]);
-        state.storage.accounts_filter_active = true;
-        state.storage.accounts_filter = tui_input::Input::default().with_value("ac".to_string());
+        state.storage.accounts_nav.filter_active = true;
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("ac".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.storage.accounts_filter_active);
-        assert_eq!(state.storage.accounts_filter.value(), "");
+        assert!(!state.storage.accounts_nav.filter_active);
+        assert_eq!(state.storage.accounts_nav.filter.value(), "");
     }
 
     #[test]
@@ -936,9 +896,10 @@ mod tests {
         // instead of leaving the view.
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("acct1")]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("ac".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("ac".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.storage.accounts_filter.value(), "");
+        assert_eq!(state.storage.accounts_nav.filter.value(), "");
         // With the filter gone, Esc falls through to breadcrumb navigation.
         assert!(!handle(Action::Back, &mut state));
     }
@@ -950,11 +911,12 @@ mod tests {
         // into the highlighted account.
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("acct1")]);
-        state.storage.accounts_filter_active = true;
-        state.storage.accounts_filter = tui_input::Input::default().with_value("ac".to_string());
+        state.storage.accounts_nav.filter_active = true;
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("ac".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
-        assert!(!state.storage.accounts_filter_active);
-        assert_eq!(state.storage.accounts_filter.value(), "ac");
+        assert!(!state.storage.accounts_nav.filter_active);
+        assert_eq!(state.storage.accounts_nav.filter.value(), "ac");
         // View did not transition on this Enter (still on the accounts view).
         assert_eq!(state.view, View::StorageAccounts);
     }
@@ -967,7 +929,8 @@ mod tests {
             account("Beta"),
             account("gamma-alpha"),
         ]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("AL".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("AL".to_string());
         let names: Vec<&str> = state
             .storage
             .filtered_accounts()
@@ -983,14 +946,15 @@ mod tests {
         // length, not the raw length.
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("alpha"), account("beta"), account("alphabet")]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("alpha".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("alpha".to_string());
         assert!(handle(Action::GotoBottom, &mut state));
         assert_eq!(
-            state.storage.accounts_cursor, 1,
+            state.storage.accounts_nav.cursor, 1,
             "GotoBottom clamps to filtered len-1, not raw len-1",
         );
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.accounts_cursor, 1, "MoveDown clamped");
+        assert_eq!(state.storage.accounts_nav.cursor, 1, "MoveDown clamped");
     }
 
     #[test]
@@ -1000,9 +964,10 @@ mod tests {
         let mut state = fixture();
         let target = account("zeta");
         state.storage.accounts = Some(vec![account("alpha"), account("beta"), target.clone()]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("zeta".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("zeta".to_string());
         // Filter is inactive here (committed); cursor 0 == only filtered row.
-        state.storage.accounts_cursor = 0;
+        state.storage.accounts_nav.cursor = 0;
         assert!(handle(Action::OpenSelected, &mut state));
         // Enter now drills into the overview screen (one step before containers).
         assert_eq!(state.view, View::StorageAccountOverview);
@@ -1023,7 +988,8 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("alpha"), account("beta")]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("al".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("al".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(
@@ -1043,7 +1009,8 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("alpha"), account("beta")]);
-        state.storage.accounts_filter = tui_input::Input::default().with_value("zzz".to_string());
+        state.storage.accounts_nav.filter =
+            tui_input::Input::default().with_value("zzz".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(
@@ -1059,7 +1026,7 @@ mod tests {
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("alpha")]);
-        state.storage.accounts_filter_active = true;
+        state.storage.accounts_nav.filter_active = true;
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(buf.contains(">"), "search input row should render");

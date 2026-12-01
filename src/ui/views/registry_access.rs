@@ -19,7 +19,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Wrap};
 use ratatui::Frame;
 
 use crate::azure::registry_logs::{AccessEvent, CallerKind};
@@ -36,93 +36,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let visible = state.registry.access.visible();
 
-    let mut title_spans: Vec<Span> =
-        vec![Span::styled(" access log ", Style::default().fg(theme.fg))];
-    if let Some(total) = state.registry.access.events.as_ref().map(|e| e.len()) {
-        let shown = visible.len();
-        let count = if shown != total {
-            format!("· {shown} of {total} rows ")
-        } else {
-            format!("· {total} rows ")
-        };
-        title_spans.push(Span::styled(count, Style::default().fg(theme.muted)));
-    }
-    title_spans.push(Span::styled(
-        format!("· {} ", state.registry.access.window.label()),
-        Style::default().fg(theme.fg),
-    ));
-    if state.registry.access.loading_more {
-        title_spans.push(Span::styled(
-            "· loading older… ",
-            Style::default().fg(theme.muted),
-        ));
-    } else if state.registry.access.truncated {
-        title_spans.push(Span::styled(
-            "· scroll past bottom for older rows ",
-            Style::default().fg(theme.degraded),
-        ));
-    }
-    if let Some(repo) = state.registry.access.scope.as_deref() {
-        title_spans.push(Span::styled(
-            format!("· {repo} ✓ "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    if let Some(op) = state.registry.access.operation.as_deref() {
-        title_spans.push(Span::styled(
-            format!("· op: {op} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    if state.registry.access.exclude_self {
-        let who = state
-            .registry
-            .access
-            .hidden
-            .as_ref()
-            .map(|h| h.label())
-            .unwrap_or_else(|| "you".to_string());
-        title_spans.push(Span::styled(
-            format!("· hiding {who} ✓ "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    if state.registry.access.pending && state.registry.access.events.is_some() {
-        title_spans.push(Span::styled(
-            "· refreshing… ",
-            Style::default().fg(theme.muted),
-        ));
-    }
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
-
-    // Custom-window entry row, shown only while `t` has focus.
-    let (input_area, body_area) = if state.registry.access.window_input_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(ia) = input_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("window> ", Style::default().fg(theme.accent)),
-            Span::styled(
-                state.registry.access.window_input.value(),
-                Style::default().fg(theme.fg),
-            ),
-            Span::styled("█", Style::default().fg(theme.accent)),
-            Span::styled(
-                "  (e.g. 12h, 30d, 6m, 1y — Enter applies, Esc cancels)",
-                Style::default().fg(theme.muted),
-            ),
-        ]));
-        frame.render_widget(p, ia);
-    }
+    let body_area = crate::ui::access_log::render_header(
+        frame,
+        chunks[0],
+        &state.registry.access,
+        state.registry.access.scope.clone(),
+        theme,
+    );
 
     // Pull/push activity chart from Monitor platform metrics — carved off
     // above whatever the rest of the body shows (table, empty state, or
@@ -151,7 +71,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
         let p = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
         frame.render_widget(p, body_area);
-        render_footer(frame, chunks[1], state, theme);
+        crate::ui::access_log::render_footer(frame, chunks[1], &state.registry.access, theme);
         return;
     }
 
@@ -206,22 +126,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 Constraint::Length(9),        // RESULT
             ];
             let header_row = Row::new(vec!["WHEN", "OPERATION", "CALLER", "IP", "IMAGE", "RESULT"])
-                .style(
-                    Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::BOLD),
-                );
+                .style(theme.table_header());
             let cursor = state.registry.access.cursor.min(visible.len() - 1);
             let body_rows: Vec<Row> = visible.iter().map(|e| build_row(state, e, theme)).collect();
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: visible.len(),
@@ -233,7 +146,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], state, theme);
+    crate::ui::access_log::render_footer(frame, chunks[1], &state.registry.access, theme);
 }
 
 /// Two 3-line sparkline rows (Pulls, Pushes) plus a 1-line time axis.
@@ -428,27 +341,6 @@ fn build_row<'a>(state: &AppState, event: &'a AccessEvent, theme: &Theme) -> Row
         Cell::from(event.image()).style(Style::default().fg(theme.fg)),
         Cell::from(result).style(result_style),
     ])
-}
-
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let current = state.registry.access.window.label();
-    let mut segments = vec![("j/k move".to_string(), false)];
-    segments.extend(super::window_rung_segments(
-        &current,
-        super::WINDOW_RUNGS,
-        Some("t custom window"),
-    ));
-    for hint in [
-        "m hide me",
-        "Tab operation",
-        "y yank",
-        "r refresh",
-        "Esc back",
-        "? help",
-    ] {
-        segments.push((hint.to_string(), false));
-    }
-    frame.render_widget(Paragraph::new(super::footer_line(theme, &segments)), area);
 }
 
 /// Yank text for the selected row: everything the table shows plus the raw

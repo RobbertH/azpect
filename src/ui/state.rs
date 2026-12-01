@@ -226,14 +226,14 @@ impl Category {
     pub fn reset_root_cursor(self, state: &mut AppState) {
         match self {
             Category::Apis => state.list_cursor = 0,
-            Category::Storage => state.storage.accounts_cursor = 0,
-            Category::Registries => state.registry.registries_cursor = 0,
-            Category::Cosmos => state.cosmos.accounts_cursor = 0,
-            Category::KeyVaults => state.key_vault.vaults_cursor = 0,
-            Category::ServiceBus => state.service_bus.namespaces_cursor = 0,
+            Category::Storage => state.storage.accounts_nav.cursor = 0,
+            Category::Registries => state.registry.registries_nav.cursor = 0,
+            Category::Cosmos => state.cosmos.accounts_nav.cursor = 0,
+            Category::KeyVaults => state.key_vault.vaults_nav.cursor = 0,
+            Category::ServiceBus => state.service_bus.namespaces_nav.cursor = 0,
             Category::Sql => state.sql.cursor = 0,
-            Category::LogicApps => state.logic_apps.workflows_cursor = 0,
-            Category::AppRegistrations => state.app_reg.apps_cursor = 0,
+            Category::LogicApps => state.logic_apps.workflows_nav.cursor = 0,
+            Category::AppRegistrations => state.app_reg.apps_nav.cursor = 0,
         }
     }
 
@@ -829,28 +829,15 @@ pub struct ApimCache {
     pub apis: HashMap<String, Vec<crate::azure::apim::Api>>,
     pub apis_pending: HashSet<String>,
     pub apis_error: HashMap<String, String>,
-    pub apis_cursor: usize,
-    /// Persisted viewport top for the APIs list — see
-    /// [`crate::ui::views::edge_scroll`].
-    pub apis_view_top: Cell<usize>,
-    /// `/`-search over the APIs list. `/` focuses on an empty input (a
-    /// previously committed value is discarded, vim-style), Enter commits
-    /// (value persists until the next `/`), Esc cancels and clears. Mirrors
-    /// the storage/registry filters.
-    pub apis_filter: Input,
-    pub apis_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the apis list.
+    pub apis_nav: crate::ui::rows::ListNav,
 
     /// Keyed by API resource id (`{service}/apis/{apiName}`).
     pub operations: HashMap<String, Vec<crate::azure::apim::Operation>>,
     pub operations_pending: HashSet<String>,
     pub operations_error: HashMap<String, String>,
-    pub operations_cursor: usize,
-    /// Persisted viewport top for the operations list — see
-    /// [`crate::ui::views::edge_scroll`].
-    pub operations_view_top: Cell<usize>,
-    /// `/`-search over the operations list. Same shape as `apis_filter`.
-    pub operations_filter: Input,
-    pub operations_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the operations list.
+    pub operations_nav: crate::ui::rows::ListNav,
     /// Which API the operations view is currently drilling into. Pinned when
     /// the user opens an API from `ApimApis` so navigating back to that view
     /// doesn't lose track. `None` outside the operations/policy views.
@@ -866,11 +853,11 @@ pub struct ApimCache {
 }
 
 impl ApimCache {
-    /// Apply `apis_filter` to the APIs under `service_id`. Case-insensitive
+    /// Apply `apis_nav.filter` to the APIs under `service_id`. Case-insensitive
     /// substring match over display name, gateway path, and slug; empty filter
     /// returns everything. Mirrors `StorageCache::filtered_accounts`.
     pub fn filtered_apis(&self, service_id: &str) -> Vec<&crate::azure::apim::Api> {
-        let needle = self.apis_filter.value().to_lowercase();
+        let needle = self.apis_nav.filter.value().to_lowercase();
         match self.apis.get(service_id) {
             Some(rows) => rows
                 .iter()
@@ -885,11 +872,11 @@ impl ApimCache {
         }
     }
 
-    /// Apply `operations_filter` to the operations under `api_id`.
+    /// Apply `operations_nav.filter` to the operations under `api_id`.
     /// Case-insensitive substring match over display name, URL template, HTTP
     /// method, and slug; empty filter returns everything.
     pub fn filtered_operations(&self, api_id: &str) -> Vec<&crate::azure::apim::Operation> {
-        let needle = self.operations_filter.value().to_lowercase();
+        let needle = self.operations_nav.filter.value().to_lowercase();
         match self.operations.get(api_id) {
             Some(rows) => rows
                 .iter()
@@ -937,17 +924,8 @@ pub struct StorageCache {
     pub accounts: Option<Vec<crate::azure::storage::StorageAccount>>,
     pub accounts_pending: bool,
     pub accounts_error: Option<String>,
-    pub accounts_cursor: usize,
-    /// Persisted table scroll offset, written back after render so the window
-    /// only moves when the cursor pushes against an edge (see the table
-    /// views' `TableState` wiring).
-    pub accounts_view_top: Cell<usize>,
-    /// Client-side case-insensitive substring filter applied to the accounts
-    /// list by name. Mirrors `list_filter` + `list_filter_active` so the input
-    /// forwarding code in `app.rs` can route keystrokes to the right buffer.
-    /// Empty value → all accounts pass.
-    pub accounts_filter: Input,
-    pub accounts_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the accounts list.
+    pub accounts_nav: crate::ui::rows::ListNav,
     /// Pinned account the user drilled into. Carried across the rest of the
     /// chain so per-resource fetches keep using the same account name even if
     /// the cursor in `StorageAccounts` moves.
@@ -965,15 +943,8 @@ pub struct StorageCache {
     pub containers: HashMap<String, Vec<crate::azure::storage::BlobContainer>>,
     pub containers_pending: HashSet<String>,
     pub containers_error: HashMap<String, String>,
-    pub containers_cursor: usize,
-    /// Persisted table scroll offset — see `accounts_view_top`.
-    pub containers_view_top: Cell<usize>,
-    /// Client-side case-insensitive substring filter applied to the containers
-    /// list by name. Mirrors `accounts_filter` + `accounts_filter_active` so
-    /// the input forwarding code in `app.rs` can route keystrokes to the right
-    /// buffer. Empty value → all containers pass.
-    pub containers_filter: Input,
-    pub containers_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the containers list.
+    pub containers_nav: crate::ui::rows::ListNav,
     /// Pinned container name the user drilled into.
     pub selected_container: Option<String>,
 
@@ -1008,15 +979,8 @@ pub struct StorageCache {
     /// listing that has a continuation marker; `after_action` drains it and
     /// spawns the next page (view handlers can't spawn tasks).
     pub blobs_fetch_more: bool,
-    pub blobs_cursor: usize,
-    /// Persisted table scroll offset — see `accounts_view_top`.
-    pub blobs_view_top: Cell<usize>,
-    /// Client-side case-insensitive substring filter applied to the rows of
-    /// the current folder by display name. Mirrors `accounts_filter` +
-    /// `accounts_filter_active` so the input forwarding code in `app.rs` can
-    /// route keystrokes to the right buffer. Empty value → all rows pass.
-    pub blobs_filter: Input,
-    pub blobs_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the blobs list.
+    pub blobs_nav: crate::ui::rows::ListNav,
     /// Column + direction the blobs table is sorted by. Folders always sort
     /// above blobs; the direction applies to them only on the NAME column.
     pub blobs_sort: BlobSort,
@@ -1034,13 +998,8 @@ pub struct StorageCache {
     pub queues: HashMap<String, crate::azure::storage::QueueListing>,
     pub queues_pending: HashSet<String>,
     pub queues_error: HashMap<String, String>,
-    pub queues_cursor: usize,
-    /// Persisted table scroll offset — see `accounts_view_top`.
-    pub queues_view_top: Cell<usize>,
-    /// Client-side case-insensitive substring filter on the queue name —
-    /// same shape as `containers_filter`.
-    pub queues_filter: Input,
-    pub queues_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the queues list.
+    pub queues_nav: crate::ui::rows::ListNav,
     /// Pinned queue name the user drilled into.
     pub selected_queue: Option<String>,
 
@@ -1195,11 +1154,11 @@ impl StorageCache {
         format!("{account}/{container}/{blob}")
     }
 
-    /// Apply `accounts_filter` to `accounts` as a case-insensitive substring
+    /// Apply `accounts_nav.filter` to `accounts` as a case-insensitive substring
     /// match on the account name. Returns an empty vector when accounts
     /// haven't been fetched yet. An empty filter passes everything through.
     pub fn filtered_accounts(&self) -> Vec<&crate::azure::storage::StorageAccount> {
-        let needle = self.accounts_filter.value().to_lowercase();
+        let needle = self.accounts_nav.filter.value().to_lowercase();
         match self.accounts.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -1209,7 +1168,7 @@ impl StorageCache {
         }
     }
 
-    /// Apply `containers_filter` to the containers under `account_id` as a
+    /// Apply `containers_nav.filter` to the containers under `account_id` as a
     /// case-insensitive substring match on the container name. Returns an
     /// empty vector when containers haven't been fetched yet for this
     /// account. An empty filter passes everything through.
@@ -1217,7 +1176,7 @@ impl StorageCache {
         &self,
         account_id: &str,
     ) -> Vec<&crate::azure::storage::BlobContainer> {
-        let needle = self.containers_filter.value().to_lowercase();
+        let needle = self.containers_nav.filter.value().to_lowercase();
         match self.containers.get(account_id) {
             Some(rows) => rows
                 .iter()
@@ -1227,10 +1186,10 @@ impl StorageCache {
         }
     }
 
-    /// Apply `queues_filter` to the queues under `account_id` — the same
+    /// Apply `queues_nav.filter` to the queues under `account_id` — the same
     /// case-insensitive name match as [`Self::filtered_containers`].
     pub fn filtered_queues(&self, account_id: &str) -> Vec<&crate::azure::storage::StorageQueue> {
-        let needle = self.queues_filter.value().to_lowercase();
+        let needle = self.queues_nav.filter.value().to_lowercase();
         match self.queues.get(account_id) {
             Some(listing) => listing
                 .queues
@@ -1241,7 +1200,7 @@ impl StorageCache {
         }
     }
 
-    /// The rows of the current folder as the table shows them: `blobs_filter`
+    /// The rows of the current folder as the table shows them: `blobs_nav.filter`
     /// applied as a case-insensitive substring match on the display name,
     /// folders first (by name), then blobs ordered by `blobs_sort` with the
     /// name as tie-break. Returns an empty vector when the folder hasn't
@@ -1251,7 +1210,7 @@ impl StorageCache {
             return Vec::new();
         };
         let prefix = self.blobs_prefix.as_str();
-        let needle = self.blobs_filter.value().to_lowercase();
+        let needle = self.blobs_nav.filter.value().to_lowercase();
         let passes = |row: &BlobRow<'_>| {
             needle.is_empty() || row.display_name(prefix).to_lowercase().contains(&needle)
         };
@@ -1319,13 +1278,8 @@ pub struct RegistryCache {
     pub registries: Option<Vec<crate::azure::registries::Registry>>,
     pub registries_pending: bool,
     pub registries_error: Option<String>,
-    pub registries_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub registries_view_top: Cell<usize>,
-    /// Client-side case-insensitive substring filter applied to the registries
-    /// list by name. Mirrors the storage filter inputs.
-    pub registries_filter: Input,
-    pub registries_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the registries list.
+    pub registries_nav: crate::ui::rows::ListNav,
     /// Pinned registry the user drilled into.
     pub selected_registry: Option<crate::azure::registries::Registry>,
 
@@ -1333,11 +1287,8 @@ pub struct RegistryCache {
     pub repositories: HashMap<String, Vec<crate::azure::registries::Repository>>,
     pub repositories_pending: HashSet<String>,
     pub repositories_error: HashMap<String, String>,
-    pub repositories_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub repositories_view_top: Cell<usize>,
-    pub repositories_filter: Input,
-    pub repositories_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the repositories list.
+    pub repositories_nav: crate::ui::rows::ListNav,
     /// Pinned repository name the user drilled into.
     pub selected_repository: Option<String>,
 
@@ -1345,11 +1296,8 @@ pub struct RegistryCache {
     pub tags: HashMap<String, Vec<crate::azure::registries::Tag>>,
     pub tags_pending: HashSet<String>,
     pub tags_error: HashMap<String, String>,
-    pub tags_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub tags_view_top: Cell<usize>,
-    pub tags_filter: Input,
-    pub tags_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the tags list.
+    pub tags_nav: crate::ui::rows::ListNav,
 
     /// The access-logs view (`l` on a registry or repository).
     pub access: crate::ui::access_log::AccessLog<crate::azure::registry_logs::AccessEvent, String>,
@@ -1421,12 +1369,12 @@ impl RegistryCache {
         self.pulls_generation = self.pulls_generation.wrapping_add(1);
     }
 
-    /// Apply `registries_filter` to `registries` as a case-insensitive
+    /// Apply `registries_nav.filter` to `registries` as a case-insensitive
     /// substring match on the registry name. Returns an empty vector when
     /// registries haven't been fetched yet. An empty filter passes everything
     /// through.
     pub fn filtered_registries(&self) -> Vec<&crate::azure::registries::Registry> {
-        let needle = self.registries_filter.value().to_lowercase();
+        let needle = self.registries_nav.filter.value().to_lowercase();
         match self.registries.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -1436,13 +1384,13 @@ impl RegistryCache {
         }
     }
 
-    /// Apply `repositories_filter` to the repositories under `registry_id` as
+    /// Apply `repositories_nav.filter` to the repositories under `registry_id` as
     /// a case-insensitive substring match on the repository name.
     pub fn filtered_repositories(
         &self,
         registry_id: &str,
     ) -> Vec<&crate::azure::registries::Repository> {
-        let needle = self.repositories_filter.value().to_lowercase();
+        let needle = self.repositories_nav.filter.value().to_lowercase();
         match self.repositories.get(registry_id) {
             Some(rows) => rows
                 .iter()
@@ -1452,14 +1400,14 @@ impl RegistryCache {
         }
     }
 
-    /// Apply `tags_filter` to the tags under `(registry_id, repository)` as a
+    /// Apply `tags_nav.filter` to the tags under `(registry_id, repository)` as a
     /// case-insensitive substring match on the tag name.
     pub fn filtered_tags(
         &self,
         registry_id: &str,
         repository: &str,
     ) -> Vec<&crate::azure::registries::Tag> {
-        let needle = self.tags_filter.value().to_lowercase();
+        let needle = self.tags_nav.filter.value().to_lowercase();
         let key = Self::tags_key(registry_id, repository);
         match self.tags.get(&key) {
             Some(rows) => rows
@@ -1494,11 +1442,8 @@ pub struct CosmosCache {
     pub accounts: Option<Vec<crate::azure::cosmos::CosmosAccount>>,
     pub accounts_pending: bool,
     pub accounts_error: Option<String>,
-    pub accounts_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub accounts_view_top: Cell<usize>,
-    pub accounts_filter: Input,
-    pub accounts_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the accounts list.
+    pub accounts_nav: crate::ui::rows::ListNav,
     /// Pinned account the user drilled into.
     pub selected_account: Option<crate::azure::cosmos::CosmosAccount>,
 
@@ -1506,11 +1451,8 @@ pub struct CosmosCache {
     pub databases: HashMap<String, Vec<crate::azure::cosmos::CosmosDatabase>>,
     pub databases_pending: HashSet<String>,
     pub databases_error: HashMap<String, String>,
-    pub databases_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub databases_view_top: Cell<usize>,
-    pub databases_filter: Input,
-    pub databases_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the databases list.
+    pub databases_nav: crate::ui::rows::ListNav,
     /// Pinned database name the user drilled into.
     pub selected_database: Option<String>,
 
@@ -1518,11 +1460,8 @@ pub struct CosmosCache {
     pub containers: HashMap<String, Vec<crate::azure::cosmos::CosmosContainer>>,
     pub containers_pending: HashSet<String>,
     pub containers_error: HashMap<String, String>,
-    pub containers_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub containers_view_top: Cell<usize>,
-    pub containers_filter: Input,
-    pub containers_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the containers list.
+    pub containers_nav: crate::ui::rows::ListNav,
     /// Pinned container name the user drilled into.
     pub selected_container: Option<String>,
 
@@ -1562,10 +1501,10 @@ impl CosmosCache {
         format!("{account_id}/{db}/{coll}")
     }
 
-    /// Apply `accounts_filter` to `accounts` as a case-insensitive substring
+    /// Apply `accounts_nav.filter` to `accounts` as a case-insensitive substring
     /// match on the account name. Empty filter passes everything through.
     pub fn filtered_accounts(&self) -> Vec<&crate::azure::cosmos::CosmosAccount> {
-        let needle = self.accounts_filter.value().to_lowercase();
+        let needle = self.accounts_nav.filter.value().to_lowercase();
         match self.accounts.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -1575,12 +1514,12 @@ impl CosmosCache {
         }
     }
 
-    /// Apply `databases_filter` to the databases under `account_id`.
+    /// Apply `databases_nav.filter` to the databases under `account_id`.
     pub fn filtered_databases(
         &self,
         account_id: &str,
     ) -> Vec<&crate::azure::cosmos::CosmosDatabase> {
-        let needle = self.databases_filter.value().to_lowercase();
+        let needle = self.databases_nav.filter.value().to_lowercase();
         match self.databases.get(account_id) {
             Some(rows) => rows
                 .iter()
@@ -1611,13 +1550,13 @@ impl CosmosCache {
         }
     }
 
-    /// Apply `containers_filter` to the containers under `(account_id, db)`.
+    /// Apply `containers_nav.filter` to the containers under `(account_id, db)`.
     pub fn filtered_containers(
         &self,
         account_id: &str,
         db: &str,
     ) -> Vec<&crate::azure::cosmos::CosmosContainer> {
-        let needle = self.containers_filter.value().to_lowercase();
+        let needle = self.containers_nav.filter.value().to_lowercase();
         let key = Self::containers_key(account_id, db);
         match self.containers.get(&key) {
             Some(rows) => rows
@@ -1657,12 +1596,8 @@ pub struct LogicAppsCache {
     pub workflows: Option<Vec<crate::azure::logic_apps::LogicApp>>,
     pub workflows_pending: bool,
     pub workflows_error: Option<String>,
-    pub workflows_cursor: usize,
-    /// First visible row of the workflows table (see `RegistryCache` for the
-    /// pattern rationale).
-    pub workflows_view_top: Cell<usize>,
-    pub workflows_filter: Input,
-    pub workflows_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the workflows list.
+    pub workflows_nav: crate::ui::rows::ListNav,
     /// Workflow pinned by Enter; everything below is scoped to it.
     pub selected_workflow: Option<crate::azure::logic_apps::LogicApp>,
 
@@ -1706,9 +1641,9 @@ impl LogicAppsCache {
         format!("{workflow_id}/{run_name}")
     }
 
-    /// Apply `workflows_filter` (case-insensitive substring on the name).
+    /// Apply `workflows_nav.filter` (case-insensitive substring on the name).
     pub fn filtered_workflows(&self) -> Vec<&crate::azure::logic_apps::LogicApp> {
-        let needle = self.workflows_filter.value().to_lowercase();
+        let needle = self.workflows_nav.filter.value().to_lowercase();
         match &self.workflows {
             Some(rows) => rows
                 .iter()
@@ -1732,11 +1667,8 @@ pub struct KeyVaultCache {
     pub vaults: Option<Vec<crate::azure::key_vault::KeyVault>>,
     pub vaults_pending: bool,
     pub vaults_error: Option<String>,
-    pub vaults_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub vaults_view_top: Cell<usize>,
-    pub vaults_filter: Input,
-    pub vaults_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the vaults list.
+    pub vaults_nav: crate::ui::rows::ListNav,
     /// Pinned vault the user drilled into.
     pub selected_vault: Option<crate::azure::key_vault::KeyVault>,
 
@@ -1759,11 +1691,8 @@ pub struct KeyVaultCache {
     pub items: HashMap<String, Vec<crate::azure::key_vault::KeyVaultItem>>,
     pub items_pending: HashSet<String>,
     pub items_error: HashMap<String, String>,
-    pub items_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub items_view_top: Cell<usize>,
-    pub items_filter: Input,
-    pub items_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the items list.
+    pub items_nav: crate::ui::rows::ListNav,
 
     /// `Some(_)` while a secret-value reveal modal is open (Enter / `x` on a
     /// secret row). Holds the async fetch lifecycle so the modal can show a
@@ -1812,10 +1741,10 @@ impl KeyVaultCache {
         format!("{vault_id}/{}", kind.path_segment())
     }
 
-    /// Apply `vaults_filter` to `vaults` as a case-insensitive substring match
+    /// Apply `vaults_nav.filter` to `vaults` as a case-insensitive substring match
     /// on the vault name. Empty filter passes everything through.
     pub fn filtered_vaults(&self) -> Vec<&crate::azure::key_vault::KeyVault> {
-        let needle = self.vaults_filter.value().to_lowercase();
+        let needle = self.vaults_nav.filter.value().to_lowercase();
         match self.vaults.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -1828,7 +1757,7 @@ impl KeyVaultCache {
     /// Apply `items_filter` to the items under `(vault_id, items_kind)` as a
     /// case-insensitive substring match on the item name.
     pub fn filtered_items(&self, vault_id: &str) -> Vec<&crate::azure::key_vault::KeyVaultItem> {
-        let needle = self.items_filter.value().to_lowercase();
+        let needle = self.items_nav.filter.value().to_lowercase();
         let key = Self::items_key(vault_id, self.items_kind);
         match self.items.get(&key) {
             Some(rows) => rows
@@ -1855,11 +1784,8 @@ pub struct AppRegistrationCache {
     pub activity_note: Option<String>,
     pub apps_pending: bool,
     pub apps_error: Option<String>,
-    pub apps_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub apps_view_top: Cell<usize>,
-    pub apps_filter: Input,
-    pub apps_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the apps list.
+    pub apps_nav: crate::ui::rows::ListNav,
     /// Pinned app the user drilled into.
     pub selected_app: Option<crate::azure::app_registrations::AppRegistration>,
 
@@ -1870,7 +1796,7 @@ pub struct AppRegistrationCache {
     pub sign_ins_pending: bool,
     pub sign_ins_error: Option<String>,
     pub sign_ins_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub sign_ins_view_top: Cell<usize>,
     /// Monotonic fetch-scope token — see `AccessLog::generation`.
     pub sign_ins_generation: u64,
@@ -1905,10 +1831,7 @@ impl Default for AppRegistrationCache {
             activity_note: None,
             apps_pending: false,
             apps_error: None,
-            apps_cursor: 0,
-            apps_view_top: Cell::new(0),
-            apps_filter: Input::default(),
-            apps_filter_active: false,
+            apps_nav: Default::default(),
             selected_app: None,
             sign_ins: None,
             sign_ins_pending: false,
@@ -1933,10 +1856,10 @@ impl Default for AppRegistrationCache {
 }
 
 impl AppRegistrationCache {
-    /// Apply `apps_filter` to `apps` as a case-insensitive substring match on
+    /// Apply `apps_nav.filter` to `apps` as a case-insensitive substring match on
     /// the display name and app id. Empty filter passes everything through.
     pub fn filtered_apps(&self) -> Vec<&crate::azure::app_registrations::AppRegistration> {
-        let needle = self.apps_filter.value().to_lowercase();
+        let needle = self.apps_nav.filter.value().to_lowercase();
         match self.apps.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -1992,7 +1915,7 @@ impl AppRegistrationCache {
 /// State for the Service Bus drill-in views. Three levels: namespaces →
 /// entities (queues / topics, toggled with Tab) → subscriptions (topics only).
 /// Same per-key cache discipline as [`CosmosCache`]. Queues and topics share
-/// the `entities_cursor` / `entities_filter` (mirroring the Key Vault
+/// the `entities_cursor` / `entities_nav.filter` (mirroring the Key Vault
 /// secrets/certs toggle) but live in separate maps because their row types
 /// differ. Everything is control-plane — no second auth tier.
 #[derive(Clone, Default)]
@@ -2003,23 +1926,16 @@ pub struct ServiceBusCache {
     pub namespaces: Option<Vec<crate::azure::service_bus::ServiceBusNamespace>>,
     pub namespaces_pending: bool,
     pub namespaces_error: Option<String>,
-    pub namespaces_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub namespaces_view_top: Cell<usize>,
-    pub namespaces_filter: Input,
-    pub namespaces_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the namespaces list.
+    pub namespaces_nav: crate::ui::rows::ListNav,
     /// Pinned namespace the user drilled into.
     pub selected_namespace: Option<crate::azure::service_bus::ServiceBusNamespace>,
 
     /// Which entity kind the entities view is currently showing. Toggled with
     /// Tab / Shift-Tab.
     pub entity_kind: crate::azure::service_bus::EntityKind,
-    /// Shared cursor + filter across the queue and topic lists; reset on toggle.
-    pub entities_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub entities_view_top: Cell<usize>,
-    pub entities_filter: Input,
-    pub entities_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the entities list.
+    pub entities_nav: crate::ui::rows::ListNav,
 
     /// Queues keyed by namespace resource id.
     pub queues: HashMap<String, Vec<crate::azure::service_bus::ServiceBusQueue>>,
@@ -2038,11 +1954,8 @@ pub struct ServiceBusCache {
     pub subscriptions: HashMap<String, Vec<crate::azure::service_bus::ServiceBusSubscription>>,
     pub subscriptions_pending: HashSet<String>,
     pub subscriptions_error: HashMap<String, String>,
-    pub subscriptions_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub subscriptions_view_top: Cell<usize>,
-    pub subscriptions_filter: Input,
-    pub subscriptions_filter_active: bool,
+    /// Cursor, scroll offset and `/` filter of the subscriptions list.
+    pub subscriptions_nav: crate::ui::rows::ListNav,
 }
 
 impl ServiceBusCache {
@@ -2051,10 +1964,10 @@ impl ServiceBusCache {
         format!("{namespace_id}/{topic}")
     }
 
-    /// Apply `namespaces_filter` to `namespaces` as a case-insensitive
+    /// Apply `namespaces_nav.filter` to `namespaces` as a case-insensitive
     /// substring match on the namespace name. Empty filter passes everything.
     pub fn filtered_namespaces(&self) -> Vec<&crate::azure::service_bus::ServiceBusNamespace> {
-        let needle = self.namespaces_filter.value().to_lowercase();
+        let needle = self.namespaces_nav.filter.value().to_lowercase();
         match self.namespaces.as_ref() {
             Some(rows) => rows
                 .iter()
@@ -2064,12 +1977,12 @@ impl ServiceBusCache {
         }
     }
 
-    /// Apply `entities_filter` to the queues under `namespace_id`.
+    /// Apply `entities_nav.filter` to the queues under `namespace_id`.
     pub fn filtered_queues(
         &self,
         namespace_id: &str,
     ) -> Vec<&crate::azure::service_bus::ServiceBusQueue> {
-        let needle = self.entities_filter.value().to_lowercase();
+        let needle = self.entities_nav.filter.value().to_lowercase();
         match self.queues.get(namespace_id) {
             Some(rows) => rows
                 .iter()
@@ -2079,12 +1992,12 @@ impl ServiceBusCache {
         }
     }
 
-    /// Apply `entities_filter` to the topics under `namespace_id`.
+    /// Apply `entities_nav.filter` to the topics under `namespace_id`.
     pub fn filtered_topics(
         &self,
         namespace_id: &str,
     ) -> Vec<&crate::azure::service_bus::ServiceBusTopic> {
-        let needle = self.entities_filter.value().to_lowercase();
+        let needle = self.entities_nav.filter.value().to_lowercase();
         match self.topics.get(namespace_id) {
             Some(rows) => rows
                 .iter()
@@ -2094,14 +2007,14 @@ impl ServiceBusCache {
         }
     }
 
-    /// Apply `subscriptions_filter` to the subscriptions under
+    /// Apply `subscriptions_nav.filter` to the subscriptions under
     /// `(namespace_id, topic)`.
     pub fn filtered_subscriptions(
         &self,
         namespace_id: &str,
         topic: &str,
     ) -> Vec<&crate::azure::service_bus::ServiceBusSubscription> {
-        let needle = self.subscriptions_filter.value().to_lowercase();
+        let needle = self.subscriptions_nav.filter.value().to_lowercase();
         let key = Self::subscriptions_key(namespace_id, topic);
         match self.subscriptions.get(&key) {
             Some(rows) => rows
@@ -2125,7 +2038,7 @@ pub struct SqlCache {
     pub pending: bool,
     pub error: Option<String>,
     pub cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub view_top: Cell<usize>,
     pub filter: Input,
     pub filter_active: bool,
@@ -2166,7 +2079,7 @@ pub struct SqlSessionsState {
     pub pending: bool,
     pub error: Option<String>,
     pub cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub view_top: Cell<usize>,
     pub generation: u64,
 }
@@ -2234,7 +2147,7 @@ pub struct SqlAuditState {
     pub pending: bool,
     pub error: Option<String>,
     pub cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub view_top: Cell<usize>,
     /// `/`-filter over the roll-up (matches the raw principal *and* its
     /// Graph-resolved display name — the user filters what they see). Standard
@@ -2249,7 +2162,7 @@ pub struct SqlAuditState {
     pub events_pending: bool,
     pub events_error: Option<String>,
     pub events_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub events_view_top: Cell<usize>,
     /// Server-side `succeeded == false` filter, toggled with `e` in the
     /// events view. A query parameter (all failures in the window), not a
@@ -2958,80 +2871,80 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::StorageBlobs,
-            $s.storage.blobs_filter_active,
-            $s.storage.blobs_filter,
+            $s.storage.blobs_nav.filter_active,
+            $s.storage.blobs_nav.filter,
             Filter,
-            cursor $s.storage.blobs_cursor
+            cursor $s.storage.blobs_nav.cursor
         );
         $visit!(
             View::StorageQueues,
-            $s.storage.queues_filter_active,
-            $s.storage.queues_filter,
+            $s.storage.queues_nav.filter_active,
+            $s.storage.queues_nav.filter,
             Filter,
-            cursor $s.storage.queues_cursor
+            cursor $s.storage.queues_nav.cursor
         );
         $visit!(
             View::StorageContainers,
-            $s.storage.containers_filter_active,
-            $s.storage.containers_filter,
+            $s.storage.containers_nav.filter_active,
+            $s.storage.containers_nav.filter,
             Filter,
-            cursor $s.storage.containers_cursor
+            cursor $s.storage.containers_nav.cursor
         );
         $visit!(
             View::StorageAccounts,
-            $s.storage.accounts_filter_active,
-            $s.storage.accounts_filter,
+            $s.storage.accounts_nav.filter_active,
+            $s.storage.accounts_nav.filter,
             Filter,
-            cursor $s.storage.accounts_cursor
+            cursor $s.storage.accounts_nav.cursor
         );
         $visit!(
             View::Registries,
-            $s.registry.registries_filter_active,
-            $s.registry.registries_filter,
+            $s.registry.registries_nav.filter_active,
+            $s.registry.registries_nav.filter,
             Filter,
-            cursor $s.registry.registries_cursor
+            cursor $s.registry.registries_nav.cursor
         );
         $visit!(
             View::RegistryRepositories,
-            $s.registry.repositories_filter_active,
-            $s.registry.repositories_filter,
+            $s.registry.repositories_nav.filter_active,
+            $s.registry.repositories_nav.filter,
             Filter,
-            cursor $s.registry.repositories_cursor
+            cursor $s.registry.repositories_nav.cursor
         );
         $visit!(
             View::RegistryTags,
-            $s.registry.tags_filter_active,
-            $s.registry.tags_filter,
+            $s.registry.tags_nav.filter_active,
+            $s.registry.tags_nav.filter,
             Filter,
-            cursor $s.registry.tags_cursor
+            cursor $s.registry.tags_nav.cursor
         );
         $visit!(
             View::LogicApps,
-            $s.logic_apps.workflows_filter_active,
-            $s.logic_apps.workflows_filter,
+            $s.logic_apps.workflows_nav.filter_active,
+            $s.logic_apps.workflows_nav.filter,
             Filter,
-            cursor $s.logic_apps.workflows_cursor
+            cursor $s.logic_apps.workflows_nav.cursor
         );
         $visit!(
             View::CosmosAccounts,
-            $s.cosmos.accounts_filter_active,
-            $s.cosmos.accounts_filter,
+            $s.cosmos.accounts_nav.filter_active,
+            $s.cosmos.accounts_nav.filter,
             Filter,
-            cursor $s.cosmos.accounts_cursor
+            cursor $s.cosmos.accounts_nav.cursor
         );
         $visit!(
             View::CosmosDatabases,
-            $s.cosmos.databases_filter_active,
-            $s.cosmos.databases_filter,
+            $s.cosmos.databases_nav.filter_active,
+            $s.cosmos.databases_nav.filter,
             Filter,
-            cursor $s.cosmos.databases_cursor
+            cursor $s.cosmos.databases_nav.cursor
         );
         $visit!(
             View::CosmosContainers,
-            $s.cosmos.containers_filter_active,
-            $s.cosmos.containers_filter,
+            $s.cosmos.containers_nav.filter_active,
+            $s.cosmos.containers_nav.filter,
             Filter,
-            cursor $s.cosmos.containers_cursor
+            cursor $s.cosmos.containers_nav.cursor
         );
         $visit!(
             View::CosmosItem,
@@ -3056,45 +2969,45 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::KeyVaults,
-            $s.key_vault.vaults_filter_active,
-            $s.key_vault.vaults_filter,
+            $s.key_vault.vaults_nav.filter_active,
+            $s.key_vault.vaults_nav.filter,
             Filter,
-            cursor $s.key_vault.vaults_cursor
+            cursor $s.key_vault.vaults_nav.cursor
         );
         $visit!(
             View::KeyVaultItems,
-            $s.key_vault.items_filter_active,
-            $s.key_vault.items_filter,
+            $s.key_vault.items_nav.filter_active,
+            $s.key_vault.items_nav.filter,
             Filter,
-            cursor $s.key_vault.items_cursor
+            cursor $s.key_vault.items_nav.cursor
         );
         $visit!(
             View::AppRegistrations,
-            $s.app_reg.apps_filter_active,
-            $s.app_reg.apps_filter,
+            $s.app_reg.apps_nav.filter_active,
+            $s.app_reg.apps_nav.filter,
             Filter,
-            cursor $s.app_reg.apps_cursor
+            cursor $s.app_reg.apps_nav.cursor
         );
         $visit!(
             View::ServiceBusNamespaces,
-            $s.service_bus.namespaces_filter_active,
-            $s.service_bus.namespaces_filter,
+            $s.service_bus.namespaces_nav.filter_active,
+            $s.service_bus.namespaces_nav.filter,
             Filter,
-            cursor $s.service_bus.namespaces_cursor
+            cursor $s.service_bus.namespaces_nav.cursor
         );
         $visit!(
             View::ServiceBusEntities,
-            $s.service_bus.entities_filter_active,
-            $s.service_bus.entities_filter,
+            $s.service_bus.entities_nav.filter_active,
+            $s.service_bus.entities_nav.filter,
             Filter,
-            cursor $s.service_bus.entities_cursor
+            cursor $s.service_bus.entities_nav.cursor
         );
         $visit!(
             View::ServiceBusSubscriptions,
-            $s.service_bus.subscriptions_filter_active,
-            $s.service_bus.subscriptions_filter,
+            $s.service_bus.subscriptions_nav.filter_active,
+            $s.service_bus.subscriptions_nav.filter,
             Filter,
-            cursor $s.service_bus.subscriptions_cursor
+            cursor $s.service_bus.subscriptions_nav.cursor
         );
         $visit!(
             View::Subscriptions,
@@ -3105,17 +3018,17 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::ApimApis,
-            $s.apim.apis_filter_active,
-            $s.apim.apis_filter,
+            $s.apim.apis_nav.filter_active,
+            $s.apim.apis_nav.filter,
             Filter,
-            cursor $s.apim.apis_cursor
+            cursor $s.apim.apis_nav.cursor
         );
         $visit!(
             View::ApimOperations,
-            $s.apim.operations_filter_active,
-            $s.apim.operations_filter,
+            $s.apim.operations_nav.filter_active,
+            $s.apim.operations_nav.filter,
             Filter,
-            cursor $s.apim.operations_cursor
+            cursor $s.apim.operations_nav.cursor
         );
     };
 }
@@ -3732,7 +3645,7 @@ mod tests {
         let mut state = AppState::new(Config::default());
         state.view = View::Subscriptions;
         // Pretend an old cursor was lingering from a previous session.
-        state.storage.accounts_cursor = 7;
+        state.storage.accounts_nav.cursor = 7;
         enter_category(&mut state, Category::Storage);
         assert_eq!(state.view, View::StorageAccounts);
         assert_eq!(state.last_category, Category::Storage);
@@ -3740,7 +3653,7 @@ mod tests {
         // must stay untouched by category switches.
         assert!(state.view_stack.is_empty());
         assert_eq!(
-            state.storage.accounts_cursor, 0,
+            state.storage.accounts_nav.cursor, 0,
             "root cursor should reset on enter",
         );
     }
@@ -3753,12 +3666,15 @@ mod tests {
         // gets re-asserted.
         let mut state = AppState::new(Config::default());
         state.view = View::StorageBlobs;
-        state.storage.accounts_cursor = 4; // user's place — leave alone
+        state.storage.accounts_nav.cursor = 4; // user's place — leave alone
         let stack_before = state.view_stack.clone();
         enter_category(&mut state, Category::Storage);
         assert_eq!(state.view, View::StorageBlobs, "view must not move");
         assert_eq!(state.view_stack, stack_before, "stack must not grow");
-        assert_eq!(state.storage.accounts_cursor, 4, "cursor must not reset");
+        assert_eq!(
+            state.storage.accounts_nav.cursor, 4,
+            "cursor must not reset"
+        );
         assert_eq!(state.last_category, Category::Storage);
     }
 

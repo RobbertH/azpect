@@ -3,9 +3,9 @@
 //! `state.service_bus.selected_namespace` and opens [`View::ServiceBusEntities`].
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -21,45 +21,23 @@ const HALF_PAGE: usize = 10;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.service_bus.namespaces_filter.value();
-    let filter_active = state.service_bus.namespaces_filter_active;
+    let filter_value = state.service_bus.namespaces_nav.filter.value();
+    let filter_active = state.service_bus.namespaces_nav.filter_active;
     let total = state.service_bus.namespaces.as_ref().map(|v| v.len());
     let filtered = state.service_bus.filtered_namespaces();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" service bus ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     if let Some(err) = state.service_bus.namespaces_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -123,34 +101,30 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             widths.push(Constraint::Length(14)); // LOCATION
             headers.push("LOCATION");
 
-            let header_row = Row::new(headers).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.service_bus.namespaces_cursor.min(filtered.len() - 1);
+            let cursor = state
+                .service_bus
+                .namespaces_nav
+                .cursor
+                .min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|ns| build_row(ns, state, show_sub_cols, name_w, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.service_bus.namespaces_view_top,
+                    view_top: &state.service_bus.namespaces_nav.view_top,
                 },
                 state,
                 theme,
@@ -158,7 +132,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(
@@ -196,10 +170,6 @@ fn build_row<'a>(
     Row::new(cells)
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
     match dt {
         Some(d) => d.format("%Y-%m-%d").to_string(),
@@ -210,63 +180,57 @@ fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = state.service_bus.filtered_namespaces().len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.service_bus.namespaces_filter,
-        &mut state.service_bus.namespaces_filter_active,
-        &mut state.service_bus.namespaces_cursor,
-    ) {
+    if let Some(consumed) = state.service_bus.namespaces_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
         Action::MoveDown => {
             if len > 0 {
-                state.service_bus.namespaces_cursor =
-                    (state.service_bus.namespaces_cursor + 1).min(len - 1);
+                state.service_bus.namespaces_nav.cursor =
+                    (state.service_bus.namespaces_nav.cursor + 1).min(len - 1);
             }
             true
         }
         Action::MoveUp => {
-            state.service_bus.namespaces_cursor =
-                state.service_bus.namespaces_cursor.saturating_sub(1);
+            state.service_bus.namespaces_nav.cursor =
+                state.service_bus.namespaces_nav.cursor.saturating_sub(1);
             true
         }
         Action::HalfPageDown => {
             if len > 0 {
-                state.service_bus.namespaces_cursor =
-                    (state.service_bus.namespaces_cursor + HALF_PAGE).min(len - 1);
+                state.service_bus.namespaces_nav.cursor =
+                    (state.service_bus.namespaces_nav.cursor + HALF_PAGE).min(len - 1);
             }
             true
         }
         Action::HalfPageUp => {
-            state.service_bus.namespaces_cursor = state
+            state.service_bus.namespaces_nav.cursor = state
                 .service_bus
-                .namespaces_cursor
+                .namespaces_nav
+                .cursor
                 .saturating_sub(HALF_PAGE);
             true
         }
         Action::GotoTop => {
-            state.service_bus.namespaces_cursor = 0;
+            state.service_bus.namespaces_nav.cursor = 0;
             true
         }
         Action::GotoBottom => {
             if len > 0 {
-                state.service_bus.namespaces_cursor = len - 1;
+                state.service_bus.namespaces_nav.cursor = len - 1;
             }
             true
         }
         Action::StartSearch => {
-            state.service_bus.namespaces_filter.reset();
-            state.service_bus.namespaces_cursor = 0;
-            state.service_bus.namespaces_filter_active = true;
+            state.service_bus.namespaces_nav.start_filter();
             true
         }
         Action::OpenSelected => {
             let ns = state
                 .service_bus
                 .filtered_namespaces()
-                .get(state.service_bus.namespaces_cursor)
+                .get(state.service_bus.namespaces_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(ns) = ns {
@@ -274,8 +238,8 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 // Fresh entry into the entities view: default to queues, reset
                 // the shared cursor / filter.
                 state.service_bus.entity_kind = crate::azure::service_bus::EntityKind::Queue;
-                state.service_bus.entities_cursor = 0;
-                state.service_bus.entities_filter = tui_input::Input::default();
+                state.service_bus.entities_nav.cursor = 0;
+                state.service_bus.entities_nav.filter = tui_input::Input::default();
                 state.service_bus.selected_topic = None;
                 state.view = View::ServiceBusEntities;
             }

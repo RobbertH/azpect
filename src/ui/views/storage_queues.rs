@@ -11,9 +11,9 @@
 //! failing) are flagged in the critical colour.
 
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, Wrap};
 use ratatui::Frame;
 
 use crate::azure::storage::StorageQueue;
@@ -28,8 +28,8 @@ const FOOTER_HINT: &str =
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.storage.queues_filter.value();
-    let filter_active = state.storage.queues_filter_active;
+    let filter_value = state.storage.queues_nav.filter.value();
+    let filter_active = state.storage.queues_nav.filter_active;
     let listing = state
         .storage
         .selected_account
@@ -50,38 +50,20 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled(" queues ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(account) = state.storage.selected_account.as_ref() else {
         super::muted_line(frame, body_area, "no storage account selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.storage.queues_error.get(&account.id) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -125,7 +107,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn render_table(
@@ -153,11 +135,7 @@ fn render_table(
         Cell::from("NAME"),
         Cell::from(Line::from("MESSAGES").alignment(Alignment::Right)),
     ])
-    .style(
-        Style::default()
-            .fg(theme.muted)
-            .add_modifier(Modifier::BOLD),
-    );
+    .style(theme.table_header());
 
     let body_rows: Vec<Row> = queues
         .iter()
@@ -175,20 +153,17 @@ fn render_table(
         })
         .collect();
 
-    let cursor = state.storage.queues_cursor.min(queues.len() - 1);
-    let table = Table::new(body_rows, widths)
-        .header(header_row)
-        .row_highlight_style(theme.selection())
-        .highlight_symbol("▍ ")
-        .column_spacing(2);
-    crate::ui::rows::render_table(
+    let cursor = state.storage.queues_nav.cursor.min(queues.len() - 1);
+    crate::ui::rows::render_list(
         frame,
         area,
-        table,
+        header_row,
+        body_rows,
+        widths,
         crate::ui::rows::Rows {
             cursor,
             len: queues.len(),
-            view_top: &state.storage.queues_view_top,
+            view_top: &state.storage.queues_nav.view_top,
         },
         state,
         theme,
@@ -206,10 +181,6 @@ fn row_colors(q: &StorageQueue, theme: &Theme) -> (ratatui::style::Color, ratatu
     }
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let Some(account_id) = state
         .storage
@@ -224,21 +195,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // past the end of what's rendered.
     let len = state.storage.filtered_queues(&account_id).len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.storage.queues_filter,
-        &mut state.storage.queues_filter_active,
-        &mut state.storage.queues_cursor,
-    ) {
+    if let Some(consumed) = state.storage.queues_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.queues_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.storage.queues_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.storage.queues_filter.reset();
-            state.storage.queues_cursor = 0;
-            state.storage.queues_filter_active = true;
+            state.storage.queues_nav.start_filter();
             true
         }
         Action::OpenSelected => {
@@ -259,7 +223,7 @@ fn selected_queue_name(state: &AppState, account_id: &str) -> Option<String> {
     state
         .storage
         .filtered_queues(account_id)
-        .get(state.storage.queues_cursor)
+        .get(state.storage.queues_nav.cursor)
         .map(|q| q.name.clone())
 }
 
@@ -382,7 +346,7 @@ mod tests {
     #[test]
     fn enter_pins_filtered_queue_and_opens_messages() {
         let mut state = fixture(vec![queue("alpha", Some(1)), queue("beta", Some(0))], None);
-        state.storage.queues_filter = tui_input::Input::default().with_value("BET".to_string());
+        state.storage.queues_nav.filter = tui_input::Input::default().with_value("BET".to_string());
         state.storage.messages_pager.handle(Action::StartSearch);
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageQueueMessages);
@@ -396,11 +360,11 @@ mod tests {
             vec![queue("a-1", None), queue("b", None), queue("a-2", None)],
             None,
         );
-        state.storage.queues_filter = tui_input::Input::default().with_value("a-".to_string());
+        state.storage.queues_nav.filter = tui_input::Input::default().with_value("a-".to_string());
         assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.storage.queues_cursor, 1);
+        assert_eq!(state.storage.queues_nav.cursor, 1);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.queues_cursor, 1);
+        assert_eq!(state.storage.queues_nav.cursor, 1);
         assert_eq!(yank_text(&state).as_deref(), Some("acct1/a-2"));
     }
 
@@ -408,11 +372,11 @@ mod tests {
     fn esc_while_filtering_clears_filter() {
         let mut state = fixture(vec![queue("orders", None)], None);
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.storage.queues_filter_active);
-        state.storage.queues_filter = tui_input::Input::default().with_value("or".to_string());
+        assert!(state.storage.queues_nav.filter_active);
+        state.storage.queues_nav.filter = tui_input::Input::default().with_value("or".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.storage.queues_filter_active);
-        assert_eq!(state.storage.queues_filter.value(), "");
+        assert!(!state.storage.queues_nav.filter_active);
+        assert_eq!(state.storage.queues_nav.filter.value(), "");
         assert_eq!(state.view, View::StorageQueues);
     }
 
@@ -421,9 +385,9 @@ mod tests {
         // `/or`, Enter to browse the narrowed list, then Esc clears the filter
         // instead of leaving the view.
         let mut state = fixture(vec![queue("orders", None)], None);
-        state.storage.queues_filter = tui_input::Input::default().with_value("or".to_string());
+        state.storage.queues_nav.filter = tui_input::Input::default().with_value("or".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.storage.queues_filter.value(), "");
+        assert_eq!(state.storage.queues_nav.filter.value(), "");
         assert_eq!(state.view, View::StorageQueues);
         // With the filter gone, Esc falls through to breadcrumb navigation.
         assert!(!handle(Action::Back, &mut state));

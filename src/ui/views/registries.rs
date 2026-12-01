@@ -9,9 +9,9 @@
 //! a free-form window like "30d" or "6m". Defaults to 7d.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Cell, Paragraph, Row};
 use ratatui::Frame;
 
 use super::detail::format_count;
@@ -28,45 +28,23 @@ use crate::ui::theme::Theme;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.registries_filter.value();
-    let filter_active = state.registry.registries_filter_active;
+    let filter_value = state.registry.registries_nav.filter.value();
+    let filter_active = state.registry.registries_nav.filter_active;
     let total = state.registry.registries.as_ref().map(|v| v.len());
     let filtered = state.registry.filtered_registries();
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" container registries ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
     title_spans.push(Span::styled(
         format!("· pulls {} ", state.registry.pulls_window().label()),
         Style::default().fg(theme.muted),
     ));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     // PULLS-column window entry row, shown only while `t` has focus. Same
     // shape as the access-log view's custom window input.
@@ -189,34 +167,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             widths.push(Constraint::Length(14)); // LOCATION
             headers.push("LOCATION".to_string());
 
-            let header_row = Row::new(headers).style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.registry.registries_cursor.min(filtered.len() - 1);
+            let cursor = state.registry.registries_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|registry| build_row(registry, state, show_sub_cols, show_anon, name_w, theme))
                 .collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.registry.registries_view_top,
+                    view_top: &state.registry.registries_nav.view_top,
                 },
                 state,
                 theme,
@@ -364,21 +334,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
     }
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.registry.registries_filter,
-        &mut state.registry.registries_filter_active,
-        &mut state.registry.registries_cursor,
-    ) {
+    if let Some(consumed) = state.registry.registries_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.registries_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.registry.registries_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.registry.registries_filter.reset();
-            state.registry.registries_cursor = 0;
-            state.registry.registries_filter_active = true;
+            state.registry.registries_nav.start_filter();
             true
         }
         // PULLS-column window: `0`/`1`/`7` direct, `t` free-form. The
@@ -404,13 +367,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let registry = state
                 .registry
                 .filtered_registries()
-                .get(state.registry.registries_cursor)
+                .get(state.registry.registries_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(registry) = registry {
                 state.registry.selected_registry = Some(registry);
-                state.registry.repositories_cursor = 0;
-                state.registry.repositories_filter = tui_input::Input::default();
+                state.registry.repositories_nav.cursor = 0;
+                state.registry.repositories_nav.filter = tui_input::Input::default();
                 state.view = View::RegistryRepositories;
             }
             true
@@ -420,7 +383,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let registry = state
                 .registry
                 .filtered_registries()
-                .get(state.registry.registries_cursor)
+                .get(state.registry.registries_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(registry) = registry {
@@ -620,7 +583,7 @@ mod tests {
             registry("Dev-Acr"),
             registry("other"),
         ]);
-        state.registry.registries_filter = tui_input::Input::default().with_value("ACR".into());
+        state.registry.registries_nav.filter = tui_input::Input::default().with_value("ACR".into());
         let names: Vec<&str> = state
             .registry
             .filtered_registries()

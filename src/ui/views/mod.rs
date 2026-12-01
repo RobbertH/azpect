@@ -108,6 +108,65 @@ pub(crate) fn move_cursor(
     true
 }
 
+/// A list title's row count: `· 3 of 12 ` while a filter narrows it, `· 12 `
+/// otherwise, nothing before the first load.
+pub(crate) fn count_label(total: Option<usize>, shown: usize, filter: &str) -> String {
+    match total {
+        Some(t) if !filter.is_empty() => format!("· {shown} of {t} "),
+        Some(t) => format!("· {t} "),
+        None => String::new(),
+    }
+}
+
+/// Add the `/filter ` chip to a title while the filter is focused or set.
+pub(crate) fn push_filter_chip(
+    title: &mut Vec<Span<'_>>,
+    active: bool,
+    filter: &str,
+    theme: &Theme,
+) {
+    if active || !filter.is_empty() {
+        title.push(Span::styled(
+            format!("/{filter} "),
+            Style::default().fg(theme.accent),
+        ));
+    }
+}
+
+/// Draw a view's bordered frame with `title` and return the area inside it.
+pub(crate) fn titled_block(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    title: Vec<Span<'_>>,
+    theme: &Theme,
+) -> ratatui::layout::Rect {
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .title(Line::from(title));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+/// While the filter box has focus, draw it on the first row of `inner`.
+/// Returns what is left for the list body.
+pub(crate) fn filter_box(
+    frame: &mut ratatui::Frame,
+    inner: ratatui::layout::Rect,
+    active: bool,
+    filter: &str,
+    theme: &Theme,
+) -> ratatui::layout::Rect {
+    use ratatui::layout::{Constraint, Layout};
+    if !active {
+        return inner;
+    }
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    filter_input_line(frame, parts[0], filter, theme);
+    parts[1]
+}
+
 /// One muted line filling `area` — a view's loading / empty / hint state.
 pub(crate) fn muted_line<'a>(
     frame: &mut ratatui::Frame,

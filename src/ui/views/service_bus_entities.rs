@@ -9,8 +9,8 @@
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::text::Span;
+use ratatui::widgets::{Cell, Row};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -27,8 +27,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let kind = state.service_bus.entity_kind;
     let kind_label = kind.label();
-    let filter_value = state.service_bus.entities_filter.value();
-    let filter_active = state.service_bus.entities_filter_active;
+    let filter_value = state.service_bus.entities_nav.filter.value();
+    let filter_active = state.service_bus.entities_nav.filter_active;
 
     let (total, filtered_len) = match (state.service_bus.selected_namespace.as_ref(), kind) {
         (Some(ns), EntityKind::Queue) => (
@@ -52,32 +52,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled("[Tab: switch]", Style::default().fg(theme.muted)),
         Span::raw(" "),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(ns) = state.service_bus.selected_namespace.as_ref() else {
         super::muted_line(frame, body_area, "no namespace selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
@@ -96,7 +78,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     if let Some(err) = error {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -107,7 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             format!("press r to load {kind_label}.")
         };
         super::muted_line(frame, body_area, msg, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -116,13 +98,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         EntityKind::Topic => render_topics(frame, body_area, state, &ns.id, theme),
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, theme: &Theme) {
     let filtered = state.service_bus.filtered_queues(ns_id);
     if filtered.is_empty() {
-        let msg = if state.service_bus.entities_filter.value().is_empty() {
+        let msg = if state.service_bus.entities_nav.filter.value().is_empty() {
             "no queues in this namespace."
         } else {
             "no queues match the current filter."
@@ -155,34 +137,30 @@ fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
     let header_row = Row::new(vec![
         "NAME", "STATUS", "ACTIVE", "DLQ", "SCHED", "TOTAL", "MAXDEL",
     ])
-    .style(
-        Style::default()
-            .fg(theme.muted)
-            .add_modifier(Modifier::BOLD),
-    );
+    .style(theme.table_header());
 
-    let cursor = state.service_bus.entities_cursor.min(filtered.len() - 1);
+    let cursor = state
+        .service_bus
+        .entities_nav
+        .cursor
+        .min(filtered.len() - 1);
     let body_rows: Vec<Row> = filtered
         .iter()
         .map(|q| queue_row(q, name_w, theme))
         .collect();
 
-    let table = Table::new(body_rows, widths)
-        .header(header_row)
-        .row_highlight_style(theme.selection())
-        .highlight_symbol("▍ ")
-        .column_spacing(2);
-
     // Offset persisted across frames so the window only scrolls when the
     // cursor pushes against an edge (ratatui reconciles it during render).
-    crate::ui::rows::render_table(
+    crate::ui::rows::render_list(
         frame,
         area,
-        table,
+        header_row,
+        body_rows,
+        widths,
         crate::ui::rows::Rows {
             cursor,
             len: filtered.len(),
-            view_top: &state.service_bus.entities_view_top,
+            view_top: &state.service_bus.entities_nav.view_top,
         },
         state,
         theme,
@@ -205,7 +183,7 @@ fn queue_row<'a>(q: &'a ServiceBusQueue, name_w: u16, theme: &Theme) -> Row<'a> 
 fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, theme: &Theme) {
     let filtered = state.service_bus.filtered_topics(ns_id);
     if filtered.is_empty() {
-        let msg = if state.service_bus.entities_filter.value().is_empty() {
+        let msg = if state.service_bus.entities_nav.filter.value().is_empty() {
             "no topics in this namespace."
         } else {
             "no topics match the current filter."
@@ -230,34 +208,30 @@ fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
         Constraint::Length(6),      // SUBS
         Constraint::Length(12),     // SIZE
     ];
-    let header_row = Row::new(vec!["NAME", "STATUS", "SUBS", "SIZE"]).style(
-        Style::default()
-            .fg(theme.muted)
-            .add_modifier(Modifier::BOLD),
-    );
+    let header_row = Row::new(vec!["NAME", "STATUS", "SUBS", "SIZE"]).style(theme.table_header());
 
-    let cursor = state.service_bus.entities_cursor.min(filtered.len() - 1);
+    let cursor = state
+        .service_bus
+        .entities_nav
+        .cursor
+        .min(filtered.len() - 1);
     let body_rows: Vec<Row> = filtered
         .iter()
         .map(|t| topic_row(t, name_w, theme))
         .collect();
 
-    let table = Table::new(body_rows, widths)
-        .header(header_row)
-        .row_highlight_style(theme.selection())
-        .highlight_symbol("▍ ")
-        .column_spacing(2);
-
     // Offset persisted across frames so the window only scrolls when the
     // cursor pushes against an edge (ratatui reconciles it during render).
-    crate::ui::rows::render_table(
+    crate::ui::rows::render_list(
         frame,
         area,
-        table,
+        header_row,
+        body_rows,
+        widths,
         crate::ui::rows::Rows {
             cursor,
             len: filtered.len(),
-            view_top: &state.service_bus.entities_view_top,
+            view_top: &state.service_bus.entities_nav.view_top,
         },
         state,
         theme,
@@ -321,10 +295,6 @@ fn format_bytes(bytes: Option<i64>) -> String {
     format!("{value:.1} {}", units[unit])
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 /// Bare name of the entity (queue or topic) currently under the cursor. The
 /// global yank handler prepends the namespace name.
 pub fn yank_text(state: &AppState) -> Option<String> {
@@ -333,12 +303,12 @@ pub fn yank_text(state: &AppState) -> Option<String> {
         EntityKind::Queue => state
             .service_bus
             .filtered_queues(&ns.id)
-            .get(state.service_bus.entities_cursor)
+            .get(state.service_bus.entities_nav.cursor)
             .map(|q| q.name.clone()),
         EntityKind::Topic => state
             .service_bus
             .filtered_topics(&ns.id)
-            .get(state.service_bus.entities_cursor)
+            .get(state.service_bus.entities_nav.cursor)
             .map(|t| t.name.clone()),
     }
 }
@@ -350,8 +320,8 @@ fn toggle_kind(state: &mut AppState) {
         EntityKind::Queue => EntityKind::Topic,
         EntityKind::Topic => EntityKind::Queue,
     };
-    state.service_bus.entities_cursor = 0;
-    state.service_bus.entities_filter = tui_input::Input::default();
+    state.service_bus.entities_nav.cursor = 0;
+    state.service_bus.entities_nav.filter = tui_input::Input::default();
 }
 
 /// Length of the list currently on screen, after the active filter.
@@ -371,21 +341,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     }
     let len = current_len(state);
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.service_bus.entities_filter,
-        &mut state.service_bus.entities_filter_active,
-        &mut state.service_bus.entities_cursor,
-    ) {
+    if let Some(consumed) = state.service_bus.entities_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.service_bus.entities_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.service_bus.entities_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.service_bus.entities_filter.reset();
-            state.service_bus.entities_cursor = 0;
-            state.service_bus.entities_filter_active = true;
+            state.service_bus.entities_nav.start_filter();
             true
         }
         Action::NextPanel | Action::PrevPanel => {
@@ -404,13 +367,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                     state
                         .service_bus
                         .filtered_topics(&id)
-                        .get(state.service_bus.entities_cursor)
+                        .get(state.service_bus.entities_nav.cursor)
                         .map(|t| t.name.clone())
                 });
                 if let Some(topic) = topic {
                     state.service_bus.selected_topic = Some(topic);
-                    state.service_bus.subscriptions_cursor = 0;
-                    state.service_bus.subscriptions_filter = tui_input::Input::default();
+                    state.service_bus.subscriptions_nav.cursor = 0;
+                    state.service_bus.subscriptions_nav.filter = tui_input::Input::default();
                     state.view = View::ServiceBusSubscriptions;
                 }
             }
@@ -498,11 +461,11 @@ mod tests {
     #[test]
     fn tab_toggles_kind_and_resets_cursor() {
         let mut state = fixture();
-        state.service_bus.entities_cursor = 4;
+        state.service_bus.entities_nav.cursor = 4;
         assert_eq!(state.service_bus.entity_kind, EntityKind::Queue);
         assert!(handle(Action::NextPanel, &mut state));
         assert_eq!(state.service_bus.entity_kind, EntityKind::Topic);
-        assert_eq!(state.service_bus.entities_cursor, 0);
+        assert_eq!(state.service_bus.entities_nav.cursor, 0);
         assert!(handle(Action::PrevPanel, &mut state));
         assert_eq!(state.service_bus.entity_kind, EntityKind::Queue);
     }
@@ -541,7 +504,7 @@ mod tests {
             namespace().id,
             vec![queue("first", 0, 0), queue("second", 0, 0)],
         );
-        state.service_bus.entities_cursor = 1;
+        state.service_bus.entities_nav.cursor = 1;
         assert_eq!(yank_text(&state).as_deref(), Some("second"));
     }
 

@@ -39,6 +39,40 @@ const TEXT_ROW_CAP: usize = 20_000;
 /// The gutter mark every table uses for its cursor row.
 const CURSOR_MARK: &str = "▍";
 
+/// Where the user is in one filterable list: the cursor row, the table's
+/// scroll offset, and the `/` filter narrowing the rows.
+#[derive(Clone, Default)]
+pub struct ListNav {
+    /// Index into the *filtered* rows.
+    pub cursor: usize,
+    /// Persisted table scroll offset, so the window only scrolls when the
+    /// cursor pushes against an edge (ratatui reconciles it during render).
+    pub view_top: Cell<usize>,
+    /// Case-insensitive filter text; empty shows every row.
+    pub filter: Input,
+    /// The filter box has focus — raw keystrokes flow into `filter`.
+    pub filter_active: bool,
+}
+
+impl ListNav {
+    /// The filter box's own keys — see [`crate::ui::views::filter_keys`].
+    pub fn filter_keys(&mut self, action: crate::ui::events::Action) -> Option<bool> {
+        crate::ui::views::filter_keys(
+            action,
+            &mut self.filter,
+            &mut self.filter_active,
+            &mut self.cursor,
+        )
+    }
+
+    /// `/`: open an empty filter box over the full list.
+    pub fn start_filter(&mut self) {
+        self.filter.reset();
+        self.cursor = 0;
+        self.filter_active = true;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RowSelect {
     /// Visual-line anchor; the selection spans anchor..=cursor.
@@ -231,6 +265,32 @@ pub struct Rows<'a> {
     pub cursor: usize,
     pub len: usize,
     pub view_top: &'a Cell<usize>,
+}
+
+/// Draw a list view's table in the house style — `header` over `body`, the
+/// cursor row highlighted — through [`render_table`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_list<'a, R, W>(
+    frame: &mut Frame,
+    area: Rect,
+    header: ratatui::widgets::Row<'a>,
+    body: R,
+    widths: W,
+    at: Rows<'_>,
+    state: &AppState,
+    theme: &Theme,
+) where
+    R: IntoIterator,
+    R::Item: Into<ratatui::widgets::Row<'a>>,
+    W: IntoIterator,
+    W::Item: Into<Constraint>,
+{
+    let table = Table::new(body, widths)
+        .header(header)
+        .row_highlight_style(theme.selection())
+        .highlight_symbol("▍ ")
+        .column_spacing(2);
+    render_table(frame, area, table, at, state, theme);
 }
 
 /// Draw a cursor-driven `table` — the one way a view puts a table on screen.

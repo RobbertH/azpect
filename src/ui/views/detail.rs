@@ -2201,7 +2201,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 .map(|r| r.kind == ResourceKind::Apim)
                 .unwrap_or(false);
             if is_apim {
-                state.apim.apis_cursor = 0;
+                state.apim.apis_nav.cursor = 0;
                 state.apim.selected_api_id = None;
                 state.view = View::ApimApis;
                 return true;

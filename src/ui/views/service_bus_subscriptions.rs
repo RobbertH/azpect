@@ -6,7 +6,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Cell, Paragraph, Row};
 use ratatui::Frame;
 
 use crate::azure::service_bus::ServiceBusSubscription;
@@ -20,8 +20,8 @@ const HALF_PAGE: usize = 10;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.service_bus.subscriptions_filter.value();
-    let filter_active = state.service_bus.subscriptions_filter_active;
+    let filter_value = state.service_bus.subscriptions_nav.filter.value();
+    let filter_active = state.service_bus.subscriptions_nav.filter_active;
 
     let cache_key = match (
         state.service_bus.selected_namespace.as_ref(),
@@ -41,11 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (Some(ns), Some(topic)) => state.service_bus.filtered_subscriptions(&ns.id, topic),
         _ => Vec::new(),
     };
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = super::count_label(total, filtered.len(), filter_value);
     let topic_label = state
         .service_bus
         .selected_topic
@@ -55,38 +51,20 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled(format!(" {topic_label} "), Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[0]);
-    frame.render_widget(block, chunks[0]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(key) = cache_key else {
         super::muted_line(frame, body_area, "no topic selected.", theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.service_bus.subscriptions_error.get(&key) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[1], theme);
+        super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
         return;
     }
 
@@ -136,34 +114,27 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 "MAXDEL",
                 "FORWARD TO",
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .style(theme.table_header());
 
             let cursor = state
                 .service_bus
-                .subscriptions_cursor
+                .subscriptions_nav
+                .cursor
                 .min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered.iter().map(|s| build_row(s, theme)).collect();
 
-            let table = Table::new(body_rows, widths)
-                .header(header_row)
-                .row_highlight_style(theme.selection())
-                .highlight_symbol("▍ ")
-                .column_spacing(2);
-
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            crate::ui::rows::render_table(
+            crate::ui::rows::render_list(
                 frame,
                 body_area,
-                table,
+                header_row,
+                body_rows,
+                widths,
                 crate::ui::rows::Rows {
                     cursor,
                     len: filtered.len(),
-                    view_top: &state.service_bus.subscriptions_view_top,
+                    view_top: &state.service_bus.subscriptions_nav.view_top,
                 },
                 state,
                 theme,
@@ -171,7 +142,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[1], theme);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 fn build_row<'a>(s: &'a ServiceBusSubscription, theme: &Theme) -> Row<'a> {
@@ -216,10 +187,6 @@ fn render_msg(frame: &mut Frame, area: Rect, theme: &Theme, msg: &str) {
     frame.render_widget(p, area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let (Some(ns_id), Some(topic)) = (
         state
@@ -236,56 +203,50 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .filtered_subscriptions(&ns_id, &topic)
         .len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.service_bus.subscriptions_filter,
-        &mut state.service_bus.subscriptions_filter_active,
-        &mut state.service_bus.subscriptions_cursor,
-    ) {
+    if let Some(consumed) = state.service_bus.subscriptions_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
         Action::MoveDown => {
             if len > 0 {
-                state.service_bus.subscriptions_cursor =
-                    (state.service_bus.subscriptions_cursor + 1).min(len - 1);
+                state.service_bus.subscriptions_nav.cursor =
+                    (state.service_bus.subscriptions_nav.cursor + 1).min(len - 1);
             }
             true
         }
         Action::MoveUp => {
-            state.service_bus.subscriptions_cursor =
-                state.service_bus.subscriptions_cursor.saturating_sub(1);
+            state.service_bus.subscriptions_nav.cursor =
+                state.service_bus.subscriptions_nav.cursor.saturating_sub(1);
             true
         }
         Action::HalfPageDown => {
             if len > 0 {
-                state.service_bus.subscriptions_cursor =
-                    (state.service_bus.subscriptions_cursor + HALF_PAGE).min(len - 1);
+                state.service_bus.subscriptions_nav.cursor =
+                    (state.service_bus.subscriptions_nav.cursor + HALF_PAGE).min(len - 1);
             }
             true
         }
         Action::HalfPageUp => {
-            state.service_bus.subscriptions_cursor = state
+            state.service_bus.subscriptions_nav.cursor = state
                 .service_bus
-                .subscriptions_cursor
+                .subscriptions_nav
+                .cursor
                 .saturating_sub(HALF_PAGE);
             true
         }
         Action::GotoTop => {
-            state.service_bus.subscriptions_cursor = 0;
+            state.service_bus.subscriptions_nav.cursor = 0;
             true
         }
         Action::GotoBottom => {
             if len > 0 {
-                state.service_bus.subscriptions_cursor = len - 1;
+                state.service_bus.subscriptions_nav.cursor = len - 1;
             }
             true
         }
         Action::StartSearch => {
-            state.service_bus.subscriptions_filter.reset();
-            state.service_bus.subscriptions_cursor = 0;
-            state.service_bus.subscriptions_filter_active = true;
+            state.service_bus.subscriptions_nav.start_filter();
             true
         }
         _ => false,
@@ -367,11 +328,11 @@ mod tests {
             .subscriptions
             .insert(key, vec![sub("a", 0), sub("b", 0)]);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.service_bus.subscriptions_cursor, 1);
+        assert_eq!(state.service_bus.subscriptions_nav.cursor, 1);
         // Can't move past the last row.
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.service_bus.subscriptions_cursor, 1);
+        assert_eq!(state.service_bus.subscriptions_nav.cursor, 1);
         assert!(handle(Action::MoveUp, &mut state));
-        assert_eq!(state.service_bus.subscriptions_cursor, 0);
+        assert_eq!(state.service_bus.subscriptions_nav.cursor, 0);
     }
 }

@@ -559,11 +559,7 @@ fn render_table(
                 "source".to_string(),
                 "message".to_string(),
             ])
-            .style(
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            .style(theme.table_header()),
         )
         .column_spacing(COLUMN_SPACING);
     frame.render_widget(table, area);

@@ -5,7 +5,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::{edge_scroll, truncate_ellipsis};
@@ -59,8 +59,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(header, chunks[0]);
 
     let svc_id_opt = service_id(state);
-    let filter_value = state.apim.apis_filter.value();
-    let filter_active = state.apim.apis_filter_active;
+    let filter_value = state.apim.apis_nav.filter.value();
+    let filter_active = state.apim.apis_nav.filter_active;
 
     // Title: total count, switching to `N of M` while a filter narrows the
     // list, plus a `/{filter}` chip. Mirrors the storage / registry views.
@@ -80,39 +80,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled(" apis ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    if filter_active || !filter_value.is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{filter_value} "),
-            Style::default().fg(theme.accent),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(Line::from(title_spans));
-    let inner = block.inner(chunks[1]);
-    frame.render_widget(block, chunks[1]);
+    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    let inner = super::titled_block(frame, chunks[1], title_spans, theme);
 
     // Optional filter input row at the top of the inner area.
-    let (search_area, body_area) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
 
     let Some(svc_id) = svc_id_opt else {
         super::muted_line(frame, body_area, "no APIM service selected.", theme);
-        render_footer(frame, chunks[2], theme);
+        super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
         return;
     };
 
     if let Some(err) = state.apim.apis_error.get(&svc_id) {
         super::error_body(frame, body_area, err, theme);
-        render_footer(frame, chunks[2], theme);
+        super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
         return;
     }
 
@@ -147,12 +129,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(Paragraph::new(column_header(theme)), parts[0]);
             let rows_area = parts[1];
 
-            let cursor = state.apim.apis_cursor.min(filtered.len() - 1);
+            let cursor = state.apim.apis_nav.cursor.min(filtered.len() - 1);
             state
                 .rows
                 .track(crate::ui::state::View::ApimApis, cursor, filtered.len());
             let visible = rows_area.height as usize;
-            let scroll = edge_scroll(&state.apim.apis_view_top, cursor, filtered.len(), visible);
+            let scroll = edge_scroll(
+                &state.apim.apis_nav.view_top,
+                cursor,
+                filtered.len(),
+                visible,
+            );
 
             // `service url` is the trailing column, so it gets exactly the width
             // left after the marker gutter + the two fixed columns and their
@@ -221,7 +208,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
     }
 
-    render_footer(frame, chunks[2], theme);
+    super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
 }
 
 /// Column-header row, aligned to the same widths the data rows use (including
@@ -241,10 +228,6 @@ fn column_header(theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(head, style))
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    super::muted_line(frame, area, FOOTER_HINT, theme);
-}
-
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let Some(svc_id) = service_id(state) else {
         return false;
@@ -253,21 +236,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // the end of what's rendered. Mirrors `storage_blobs::handle`.
     let len = state.apim.filtered_apis(&svc_id).len();
 
-    if let Some(consumed) = super::filter_keys(
-        action,
-        &mut state.apim.apis_filter,
-        &mut state.apim.apis_filter_active,
-        &mut state.apim.apis_cursor,
-    ) {
+    if let Some(consumed) = state.apim.apis_nav.filter_keys(action) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.apim.apis_cursor, len) => true,
+        _ if super::move_cursor(action, &mut state.apim.apis_nav.cursor, len) => true,
         Action::StartSearch => {
-            state.apim.apis_filter.reset();
-            state.apim.apis_cursor = 0;
-            state.apim.apis_filter_active = true;
+            state.apim.apis_nav.start_filter();
             true
         }
         Action::OpenSelected => {
@@ -276,12 +252,12 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             let api_id = state
                 .apim
                 .filtered_apis(&svc_id)
-                .get(state.apim.apis_cursor)
+                .get(state.apim.apis_nav.cursor)
                 .map(|api| api.id.clone());
             if let Some(api_id) = api_id {
                 state.apim.selected_api_id = Some(api_id);
-                state.apim.operations_cursor = 0;
-                state.apim.operations_filter = tui_input::Input::default();
+                state.apim.operations_nav.cursor = 0;
+                state.apim.operations_nav.filter = tui_input::Input::default();
                 state.view = View::ApimOperations;
             }
             true
@@ -424,7 +400,8 @@ mod tests {
                 service_url: Some("https://echo.example.com".into()),
             }],
         );
-        state.apim.operations_filter = tui_input::Input::default().with_value("stale".to_string());
+        state.apim.operations_nav.filter =
+            tui_input::Input::default().with_value("stale".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::ApimOperations);
         assert_eq!(
@@ -432,7 +409,7 @@ mod tests {
             Some("/svc/myapim/apis/echo")
         );
         // Drilling in must not carry a stale operations filter along.
-        assert_eq!(state.apim.operations_filter.value(), "");
+        assert_eq!(state.apim.operations_nav.filter.value(), "");
     }
 
     fn three_apis() -> AppState {
@@ -470,27 +447,27 @@ mod tests {
     fn slash_opens_filter_input() {
         let mut state = three_apis();
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.apim.apis_filter_active);
+        assert!(state.apim.apis_nav.filter_active);
     }
 
     #[test]
     fn esc_in_filter_clears_buffer() {
         let mut state = three_apis();
-        state.apim.apis_filter_active = true;
-        state.apim.apis_filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.apis_nav.filter_active = true;
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("pay".to_string());
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.apim.apis_filter_active);
-        assert_eq!(state.apim.apis_filter.value(), "");
+        assert!(!state.apim.apis_nav.filter_active);
+        assert_eq!(state.apim.apis_nav.filter.value(), "");
     }
 
     #[test]
     fn enter_in_filter_keeps_value_and_deactivates() {
         let mut state = three_apis();
-        state.apim.apis_filter_active = true;
-        state.apim.apis_filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.apis_nav.filter_active = true;
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("pay".to_string());
         assert!(handle(Action::OpenSelected, &mut state));
-        assert!(!state.apim.apis_filter_active);
-        assert_eq!(state.apim.apis_filter.value(), "pay");
+        assert!(!state.apim.apis_nav.filter_active);
+        assert_eq!(state.apim.apis_nav.filter.value(), "pay");
         assert_eq!(state.view, View::ApimApis);
     }
 
@@ -498,7 +475,7 @@ mod tests {
     fn filter_matches_display_name_path_and_slug() {
         let mut state = three_apis();
         // path match
-        state.apim.apis_filter = tui_input::Input::default().with_value("catalog".to_string());
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("catalog".to_string());
         let names: Vec<&str> = state
             .apim
             .filtered_apis("/svc/myapim")
@@ -507,7 +484,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Catalog API"]);
         // case-insensitive display-name match
-        state.apim.apis_filter = tui_input::Input::default().with_value("ORDER".to_string());
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("ORDER".to_string());
         let names: Vec<&str> = state
             .apim
             .filtered_apis("/svc/myapim")
@@ -520,11 +497,11 @@ mod tests {
     #[test]
     fn navigation_and_open_use_filtered_slice() {
         let mut state = three_apis();
-        state.apim.apis_filter = tui_input::Input::default().with_value("pay".to_string());
-        state.apim.apis_cursor = 0;
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.apis_nav.cursor = 0;
         // Only one match -> GotoBottom clamps to filtered len-1 == 0.
         assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.apim.apis_cursor, 0);
+        assert_eq!(state.apim.apis_nav.cursor, 0);
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::ApimOperations);
         assert_eq!(
@@ -540,7 +517,7 @@ mod tests {
         let backend = TestBackend::new(100, 12);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = three_apis();
-        state.apim.apis_filter = tui_input::Input::default().with_value("pay".to_string());
+        state.apim.apis_nav.filter = tui_input::Input::default().with_value("pay".to_string());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
         assert!(
@@ -576,10 +553,10 @@ mod tests {
             ],
         );
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.apim.apis_cursor, 1);
+        assert_eq!(state.apim.apis_nav.cursor, 1);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.apim.apis_cursor, 1, "clamped to last");
+        assert_eq!(state.apim.apis_nav.cursor, 1, "clamped to last");
         assert!(handle(Action::GotoTop, &mut state));
-        assert_eq!(state.apim.apis_cursor, 0);
+        assert_eq!(state.apim.apis_nav.cursor, 0);
     }
 }

@@ -14,6 +14,13 @@ use tui_input::Input;
 use crate::azure::key_vault_logs::{AccessPage, AccessRow, AccessWindow, SelfIdentity};
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, View};
+use crate::ui::theme::Theme;
+use crate::ui::views;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
 
 const HALF_PAGE: usize = 10;
 
@@ -28,7 +35,7 @@ pub struct AccessLog<E, S> {
     pub pending: bool,
     pub error: Option<String>,
     pub cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
+    /// Persisted table scroll offset — see `ListNav::view_top`.
     pub view_top: Cell<usize>,
     /// Monotonic fetch-scope token, same idea as `LogsCache::generation`: a
     /// landing page whose generation is stale is discarded, so rapid filter
@@ -341,4 +348,95 @@ pub fn handle<E: AccessRow, S>(
         _ => return false,
     }
     true
+}
+
+/// Draw the view's frame — the title with its row count, window and query
+/// chips, plus the custom-window entry row while `t` has focus — and return
+/// the area left for the body. `scope` labels the item the query is scoped to.
+pub fn render_header<E: AccessRow, S>(
+    frame: &mut Frame,
+    area: Rect,
+    log: &AccessLog<E, S>,
+    scope: Option<String>,
+    theme: &Theme,
+) -> Rect {
+    let fg = Style::default().fg(theme.fg);
+    let muted = Style::default().fg(theme.muted);
+    let accent = Style::default().fg(theme.accent);
+
+    let mut title: Vec<Span> = vec![Span::styled(" access log ", fg)];
+    if let Some(total) = log.events.as_ref().map(|e| e.len()) {
+        let shown = log.visible().len();
+        let count = if shown != total {
+            format!("· {shown} of {total} rows ")
+        } else {
+            format!("· {total} rows ")
+        };
+        title.push(Span::styled(count, muted));
+    }
+    title.push(Span::styled(format!("· {} ", log.window.label()), fg));
+    if log.loading_more {
+        title.push(Span::styled("· loading older… ", muted));
+    } else if log.truncated {
+        title.push(Span::styled(
+            "· scroll past bottom for older rows ",
+            Style::default().fg(theme.degraded),
+        ));
+    }
+    if let Some(scope) = scope {
+        title.push(Span::styled(format!("· {scope} ✓ "), accent));
+    }
+    if let Some(op) = log.operation.as_deref() {
+        title.push(Span::styled(format!("· op: {op} "), accent));
+    }
+    if log.exclude_self {
+        let who = log
+            .hidden
+            .as_ref()
+            .map(|h| h.label())
+            .unwrap_or_else(|| "you".to_string());
+        title.push(Span::styled(format!("· hiding {who} ✓ "), accent));
+    }
+    if log.pending && log.events.is_some() {
+        title.push(Span::styled("· refreshing… ", muted));
+    }
+    let inner = views::titled_block(frame, area, title, theme);
+
+    // Custom-window entry row, shown only while `t` has focus.
+    if !log.window_input_active {
+        return inner;
+    }
+    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    let input = Paragraph::new(Line::from(vec![
+        Span::styled("window> ", accent),
+        Span::styled(log.window_input.value(), fg),
+        Span::styled("█", accent),
+        Span::styled(
+            "  (e.g. 12h, 30d, 6m, 1y — Enter applies, Esc cancels)",
+            muted,
+        ),
+    ]));
+    frame.render_widget(input, parts[0]);
+    parts[1]
+}
+
+/// The key-hint footer, with the active window rung highlighted.
+pub fn render_footer<E, S>(frame: &mut Frame, area: Rect, log: &AccessLog<E, S>, theme: &Theme) {
+    let mut segments = vec![("j/k move".to_string(), false)];
+    segments.extend(views::window_rung_segments(
+        &log.window.label(),
+        views::WINDOW_RUNGS,
+        Some("t custom window"),
+    ));
+    for hint in [
+        "m hide me",
+        "Tab operation",
+        "y yank",
+        "r refresh",
+        "Esc back",
+        "? help",
+    ] {
+        segments.push((hint.to_string(), false));
+    }
+    frame.render_widget(Paragraph::new(views::footer_line(theme, &segments)), area);
 }
