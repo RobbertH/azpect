@@ -15,7 +15,7 @@
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::azure::storage::StorageQueue;
@@ -209,10 +209,18 @@ fn render_table(
         .row_highlight_style(theme.selection())
         .highlight_symbol("▍ ")
         .column_spacing(2);
-    let mut ts = TableState::default().with_offset(state.storage.queues_view_top.get());
-    ts.select(Some(cursor));
-    frame.render_stateful_widget(table, area, &mut ts);
-    state.storage.queues_view_top.set(ts.offset());
+    crate::ui::rows::render_table(
+        frame,
+        area,
+        table,
+        crate::ui::rows::Rows {
+            cursor,
+            len: queues.len(),
+            view_top: &state.storage.queues_view_top,
+        },
+        state,
+        theme,
+    );
 }
 
 /// `(name, count)` colours for one row: a poison queue holding messages is
@@ -321,7 +329,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         Action::OpenSelected => {
             if let Some(name) = selected_queue_name(state, &account_id) {
                 state.storage.selected_queue = Some(name);
-                state.storage.messages_scroll = 0;
+                state.storage.messages_pager.reset();
                 state.view = View::StorageQueueMessages;
             }
             true
@@ -460,11 +468,11 @@ mod tests {
     fn enter_pins_filtered_queue_and_opens_messages() {
         let mut state = fixture(vec![queue("alpha", Some(1)), queue("beta", Some(0))], None);
         state.storage.queues_filter = tui_input::Input::default().with_value("BET".to_string());
-        state.storage.messages_scroll = 7;
+        state.storage.messages_pager.handle(Action::StartSearch);
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::StorageQueueMessages);
         assert_eq!(state.storage.selected_queue.as_deref(), Some("beta"));
-        assert_eq!(state.storage.messages_scroll, 0);
+        assert!(!state.storage.messages_pager.search_active());
     }
 
     #[test]

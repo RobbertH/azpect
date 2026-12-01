@@ -127,6 +127,7 @@ fn render_body(
 
     let cursor = state.env_vars_view.cursor.min(vars.len() - 1);
     let revealed = state.env_vars_view.revealed;
+    let (bar, area) = crate::ui::rows::split_bar(state, area);
     let visible = area.height as usize;
     let scroll = edge_scroll(&state.env_vars_view.view_top, cursor, vars.len(), visible);
 
@@ -141,7 +142,7 @@ fn render_body(
         .skip(scroll)
         .take(visible)
         .map(|(i, v)| {
-            let selected = i == cursor;
+            let selected = state.rows.selects(i, cursor);
             let name = format!(
                 "{:<width$}",
                 truncate_right(&v.name, NAME_COL),
@@ -191,6 +192,28 @@ fn render_body(
         .collect();
 
     frame.render_widget(Paragraph::new(lines), area);
+    // Masked values stay out of the searchable text until revealed.
+    let texts = || {
+        vars.iter()
+            .map(|v| {
+                let attr = v.attribution.as_deref().unwrap_or("");
+                if revealed {
+                    format!("{} {attr} = {}", v.name, v.value)
+                } else {
+                    format!("{} {attr}", v.name)
+                }
+            })
+            .collect()
+    };
+    crate::ui::rows::finish_list(
+        frame,
+        (bar, area),
+        crate::ui::state::View::EnvVars,
+        (cursor, vars.len()),
+        texts,
+        state,
+        theme,
+    );
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {

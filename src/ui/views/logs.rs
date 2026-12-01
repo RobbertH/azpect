@@ -15,6 +15,7 @@ use crate::azure::logs::{LogLevel, LogLine};
 use crate::azure::metrics::TimeRange;
 use crate::azure::resources::ResourceKind;
 use crate::ui::events::Action;
+use crate::ui::pager::find_matches;
 #[cfg(test)]
 use crate::ui::state::View;
 use crate::ui::state::{AppState, LineAnchor};
@@ -612,34 +613,6 @@ fn cell_text(
     let lines = wrap_highlighted(value, &matches, width, base_style, hi_style);
     let count = lines.len().max(1);
     (Text::from(lines), count)
-}
-
-/// Locate every case-insensitive ASCII occurrence of `query` in `value`.
-/// Returns byte ranges suitable for slicing `value` directly (the lowercase
-/// transform preserves byte indices because non-ASCII bytes are untouched).
-fn find_matches(value: &str, query: &str) -> Vec<(usize, usize)> {
-    if query.is_empty() || value.is_empty() {
-        return Vec::new();
-    }
-    let lower = value.to_ascii_lowercase();
-    let q = query.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while from <= lower.len() {
-        match lower[from..].find(&q) {
-            Some(rel) => {
-                let start = from + rel;
-                let end = start + q.len();
-                out.push((start, end));
-                // Step at least one byte forward to avoid an infinite loop on
-                // empty queries (already short-circuited above) and to handle
-                // back-to-back matches like "aaa" with query "aa".
-                from = end.max(start + 1);
-            }
-            None => break,
-        }
-    }
-    out
 }
 
 /// Non-wrap path: turn `value` into a flat row of styled spans where each
@@ -1279,7 +1252,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // least one log line is rendered.
             if lines_len > 0 {
                 state.view = crate::ui::state::View::LogDetail;
-                state.logs.detail_scroll = 0;
+                state.logs.detail_pager.reset();
                 state.logs.visual_anchor = None;
             }
             true

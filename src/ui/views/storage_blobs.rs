@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::ui::events::Action;
@@ -338,10 +338,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            let mut ts = TableState::default().with_offset(state.storage.blobs_view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, body_area, &mut ts);
-            state.storage.blobs_view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                body_area,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: rows.len(),
+                    view_top: &state.storage.blobs_view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 
@@ -555,7 +563,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 Some(Target::Folder(prefix)) => descend(state, prefix),
                 Some(Target::Blob(name)) => {
                     state.storage.selected_blob = Some(name);
-                    state.storage.blob_preview_scroll = 0;
+                    state.storage.blob_preview_pager.reset();
                     state.view = View::StorageBlobDetail;
                 }
                 None => {}

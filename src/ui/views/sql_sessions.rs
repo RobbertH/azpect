@@ -14,7 +14,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::sql_audit::display_principal;
@@ -179,10 +179,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .row_highlight_style(theme.selection())
                 .highlight_symbol("▍ ")
                 .column_spacing(2);
-            let mut ts = TableState::default().with_offset(sessions.view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, body_area, &mut ts);
-            sessions.view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                body_area,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: rows.len(),
+                    view_top: &sessions.view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 

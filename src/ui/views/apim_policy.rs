@@ -14,9 +14,7 @@ use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
-const FOOTER_HINT: &str =
-    "j/k scroll  g/G top/bottom  y yank  o portal  Esc back  r refresh  ? help";
-const HALF_PAGE: u16 = 10;
+const FOOTER_EXTRA: &str = "  o portal  Esc back  r refresh  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([
@@ -99,17 +97,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(p, inner);
         }
         Some(Some(xml)) => {
-            // Render as a scrollable block of lines. Paragraph's built-in
-            // scroll is by visual line and counts wrapped lines independently,
-            // which matches the user's mental model when toggling wrap.
             let lines: Vec<Line> = xml
                 .lines()
                 .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(theme.fg))))
                 .collect();
-            let p = Paragraph::new(lines)
-                .scroll((state.apim.policy_scroll, 0))
-                .wrap(Wrap { trim: false });
-            frame.render_widget(p, inner);
+            state.apim.policy_pager.render(frame, inner, &lines, theme);
         }
     }
 
@@ -118,7 +110,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
     let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
+        format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(p, area);
@@ -137,51 +129,10 @@ fn short_operation_label(op_id: &str) -> Option<String> {
     Some(format!("{api}/{op}"))
 }
 
+/// Movement, search, selection and yank all live in the shared pager (see
+/// `AppState::active_pager`); the view has no keys of its own.
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let total_lines = state
-        .apim
-        .selected_operation_id
-        .as_deref()
-        .and_then(|id| state.apim.policy.get(id))
-        .and_then(|maybe| maybe.as_ref())
-        .map(|s| s.lines().count() as u16)
-        .unwrap_or(0);
-
-    match action {
-        Action::MoveDown => {
-            state.apim.policy_scroll = state
-                .apim
-                .policy_scroll
-                .saturating_add(1)
-                .min(total_lines.saturating_sub(1));
-            true
-        }
-        Action::MoveUp => {
-            state.apim.policy_scroll = state.apim.policy_scroll.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            state.apim.policy_scroll = state
-                .apim
-                .policy_scroll
-                .saturating_add(HALF_PAGE)
-                .min(total_lines.saturating_sub(1));
-            true
-        }
-        Action::HalfPageUp => {
-            state.apim.policy_scroll = state.apim.policy_scroll.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.apim.policy_scroll = 0;
-            true
-        }
-        Action::GotoBottom => {
-            state.apim.policy_scroll = total_lines.saturating_sub(1);
-            true
-        }
-        _ => false,
-    }
+    false
 }
 
 /// Selected operation's raw policy XML, for yank purposes. `None` when no
@@ -247,17 +198,24 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_clamped_to_line_count() {
+    fn pager_drives_movement_and_search() {
+        let theme = Theme::catppuccin_mocha();
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
         let mut state = fixture();
         state.apim.policy.insert(
             state.apim.selected_operation_id.clone().unwrap(),
             Some("a\nb\nc".to_string()),
         );
-        assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.apim.policy_scroll, 2);
-        assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.apim.policy_scroll, 2, "clamped");
-        assert!(handle(Action::GotoTop, &mut state));
-        assert_eq!(state.apim.policy_scroll, 0);
+        term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
+        // The view itself has no keys; the registered pager owns them.
+        assert!(!handle(Action::MoveDown, &mut state));
+        let pager = state.active_pager_mut().expect("policy view has a pager");
+        assert!(pager.handle(Action::GotoBottom).consumed);
+        assert_eq!(pager.cursor(), 2);
+        assert!(pager.handle(Action::MoveDown).consumed);
+        assert_eq!(pager.cursor(), 2, "clamped");
+        assert!(pager.handle(Action::GotoTop).consumed);
+        assert_eq!(pager.cursor(), 0);
+        assert!(pager.handle(Action::StartSearch).consumed);
     }
 }

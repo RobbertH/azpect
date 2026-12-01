@@ -12,7 +12,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -202,10 +202,18 @@ fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
 
     // Offset persisted across frames so the window only scrolls when the
     // cursor pushes against an edge (ratatui reconciles it during render).
-    let mut ts = TableState::default().with_offset(state.service_bus.entities_view_top.get());
-    ts.select(Some(cursor));
-    frame.render_stateful_widget(table, area, &mut ts);
-    state.service_bus.entities_view_top.set(ts.offset());
+    crate::ui::rows::render_table(
+        frame,
+        area,
+        table,
+        crate::ui::rows::Rows {
+            cursor,
+            len: filtered.len(),
+            view_top: &state.service_bus.entities_view_top,
+        },
+        state,
+        theme,
+    );
 }
 
 fn queue_row<'a>(q: &'a ServiceBusQueue, name_w: u16, theme: &Theme) -> Row<'a> {
@@ -273,10 +281,18 @@ fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
 
     // Offset persisted across frames so the window only scrolls when the
     // cursor pushes against an edge (ratatui reconciles it during render).
-    let mut ts = TableState::default().with_offset(state.service_bus.entities_view_top.get());
-    ts.select(Some(cursor));
-    frame.render_stateful_widget(table, area, &mut ts);
-    state.service_bus.entities_view_top.set(ts.offset());
+    crate::ui::rows::render_table(
+        frame,
+        area,
+        table,
+        crate::ui::rows::Rows {
+            cursor,
+            len: filtered.len(),
+            view_top: &state.service_bus.entities_view_top,
+        },
+        state,
+        theme,
+    );
 }
 
 fn topic_row<'a>(t: &'a ServiceBusTopic, name_w: u16, theme: &Theme) -> Row<'a> {

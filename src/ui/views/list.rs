@@ -206,6 +206,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
 
         let cursor = state.list_cursor.min(filtered.len() - 1);
+        state
+            .rows
+            .track(crate::ui::state::View::List, cursor, filtered.len());
         let visible = body_area.height as usize;
         let scroll = edge_scroll(&state.list_view_top, cursor, filtered.len(), visible);
         // Published for the post-draw decoration sweep (`app::sweep_visible_list_decorations`).
@@ -221,7 +224,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .skip(scroll)
             .take(visible)
             .map(|(i, r)| {
-                let selected = i == cursor;
+                let selected = state.rows.selects(i, cursor);
                 let fav_glyph = if state.config.is_favorite(&r.id) {
                     Span::styled("★", Style::default().fg(theme.favorite))
                 } else {

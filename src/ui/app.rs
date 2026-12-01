@@ -321,6 +321,7 @@ async fn event_loop(
                 if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
                     continue;
                 }
+                state.rows.sync_view(state.view);
                 // Auth-prompt modal takes priority over quit-confirm so its
                 // Esc dismisses the prompt instead of opening the quit dialog.
                 if state.auth_prompt != AuthPrompt::Hidden {
@@ -1836,231 +1837,47 @@ async fn run_pending_exec(
 /// past its end. Returns `true` when the key was consumed by an input.
 /// Reused by `handle_paste` so pasted text follows the exact same focus rules.
 fn forward_to_focused_text_input(state: &mut AppState, key: crossterm::event::KeyEvent) -> bool {
-    if should_forward_to_filter(state, key) {
-        state.list_filter.handle_event(&CtEvent::Key(key));
-        state.list_cursor = 0;
-        return true;
+    if !focused_input_takes(state, key) {
+        return false;
     }
-    // The logs less-style search input is the one carve-out with no cursor to
-    // reset — search steers the scroll position on Enter, not a filtered list.
-    if should_forward_to_logs_search(state, key) {
-        state.logs.search_input.handle_event(&CtEvent::Key(key));
-        return true;
+    let Some(focus) = state.focused_input() else {
+        return false;
+    };
+    focus.input.handle_event(&CtEvent::Key(key));
+    // Editing a filter reshuffles the rows a selection was anchored to.
+    let narrows = focus.cursor.is_some() || focus.scroll.is_some();
+    if let Some(cursor) = focus.cursor {
+        *cursor = 0;
     }
-    // Same shape for the KV access-logs custom window ("6m", "1y"): a plain
-    // value input, no list cursor attached.
-    if should_forward_to_access_window_input(state, key) {
-        state
-            .key_vault
-            .access_window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
+    if let Some(scroll) = focus.scroll {
+        *scroll = 0;
     }
-    // The ACR access-logs custom window input (`t`), same shape.
-    if should_forward_to_registry_access_window_input(state, key) {
-        state
-            .registry
-            .access_window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
+    if narrows {
+        state.rows.visual_anchor = None;
     }
-    // The registries list's PULLS-column window input (`t`), same shape.
-    if should_forward_to_registry_pulls_window_input(state, key) {
-        state
-            .registry
-            .pulls_window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
+    true
+}
+
+/// True when a text box has focus *and* `key` is one it consumes. Filters
+/// leave `Esc` / `Enter` (cancel / apply) and arrow / page navigation (which
+/// keeps steering the rows underneath) to the dispatcher; value prompts only
+/// reserve `Esc` / `Enter`.
+fn focused_input_takes(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
+    match state.focus_kind() {
+        Some(crate::ui::state::InputKind::Filter) => !matches!(
+            key.code,
+            KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ),
+        Some(crate::ui::state::InputKind::Value) => {
+            !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+        }
+        None => false,
     }
-    // The storage access-logs custom window input (`t`), same shape.
-    if should_forward_to_storage_access_window_input(state, key) {
-        state
-            .storage
-            .access_window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
-    }
-    // The SQL audit views' custom window input (`t`), same shape.
-    if should_forward_to_sql_audit_window_input(state, key) {
-        state
-            .sql
-            .audit
-            .window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
-    }
-    if should_forward_to_blobs_filter(state, key) {
-        state.storage.blobs_filter.handle_event(&CtEvent::Key(key));
-        state.storage.blobs_cursor = 0;
-        return true;
-    }
-    if should_forward_to_queues_filter(state, key) {
-        state.storage.queues_filter.handle_event(&CtEvent::Key(key));
-        state.storage.queues_cursor = 0;
-        return true;
-    }
-    if should_forward_to_containers_filter(state, key) {
-        state
-            .storage
-            .containers_filter
-            .handle_event(&CtEvent::Key(key));
-        state.storage.containers_cursor = 0;
-        return true;
-    }
-    if should_forward_to_accounts_filter(state, key) {
-        state
-            .storage
-            .accounts_filter
-            .handle_event(&CtEvent::Key(key));
-        state.storage.accounts_cursor = 0;
-        return true;
-    }
-    if should_forward_to_registries_filter(state, key) {
-        state
-            .registry
-            .registries_filter
-            .handle_event(&CtEvent::Key(key));
-        state.registry.registries_cursor = 0;
-        return true;
-    }
-    if should_forward_to_repositories_filter(state, key) {
-        state
-            .registry
-            .repositories_filter
-            .handle_event(&CtEvent::Key(key));
-        state.registry.repositories_cursor = 0;
-        return true;
-    }
-    if should_forward_to_tags_filter(state, key) {
-        state.registry.tags_filter.handle_event(&CtEvent::Key(key));
-        state.registry.tags_cursor = 0;
-        return true;
-    }
-    if should_forward_to_logic_apps_filter(state, key) {
-        state
-            .logic_apps
-            .workflows_filter
-            .handle_event(&CtEvent::Key(key));
-        state.logic_apps.workflows_cursor = 0;
-        return true;
-    }
-    if should_forward_to_cosmos_accounts_filter(state, key) {
-        state
-            .cosmos
-            .accounts_filter
-            .handle_event(&CtEvent::Key(key));
-        state.cosmos.accounts_cursor = 0;
-        return true;
-    }
-    if should_forward_to_cosmos_databases_filter(state, key) {
-        state
-            .cosmos
-            .databases_filter
-            .handle_event(&CtEvent::Key(key));
-        state.cosmos.databases_cursor = 0;
-        return true;
-    }
-    if should_forward_to_cosmos_containers_filter(state, key) {
-        state
-            .cosmos
-            .containers_filter
-            .handle_event(&CtEvent::Key(key));
-        state.cosmos.containers_cursor = 0;
-        return true;
-    }
-    if should_forward_to_cosmos_items_filter(state, key) {
-        state.cosmos.items_filter.handle_event(&CtEvent::Key(key));
-        state.cosmos.items_scroll = 0;
-        return true;
-    }
-    if should_forward_to_sql_filter(state, key) {
-        state.sql.filter.handle_event(&CtEvent::Key(key));
-        state.sql.cursor = 0;
-        return true;
-    }
-    if should_forward_to_sql_audit_filter(state, key) {
-        state
-            .sql
-            .audit
-            .principals_filter
-            .handle_event(&CtEvent::Key(key));
-        state.sql.audit.cursor = 0;
-        return true;
-    }
-    if should_forward_to_key_vaults_filter(state, key) {
-        state
-            .key_vault
-            .vaults_filter
-            .handle_event(&CtEvent::Key(key));
-        state.key_vault.vaults_cursor = 0;
-        return true;
-    }
-    if should_forward_to_key_vault_items_filter(state, key) {
-        state
-            .key_vault
-            .items_filter
-            .handle_event(&CtEvent::Key(key));
-        state.key_vault.items_cursor = 0;
-        return true;
-    }
-    if should_forward_to_app_reg_filter(state, key) {
-        state.app_reg.apps_filter.handle_event(&CtEvent::Key(key));
-        state.app_reg.apps_cursor = 0;
-        return true;
-    }
-    // The app-registration sign-ins custom window input (`t`), same shape as
-    // the KV access window input.
-    if should_forward_to_app_reg_window_input(state, key) {
-        state
-            .app_reg
-            .sign_ins_window_input
-            .handle_event(&CtEvent::Key(key));
-        return true;
-    }
-    if should_forward_to_sb_namespaces_filter(state, key) {
-        state
-            .service_bus
-            .namespaces_filter
-            .handle_event(&CtEvent::Key(key));
-        state.service_bus.namespaces_cursor = 0;
-        return true;
-    }
-    if should_forward_to_sb_entities_filter(state, key) {
-        state
-            .service_bus
-            .entities_filter
-            .handle_event(&CtEvent::Key(key));
-        state.service_bus.entities_cursor = 0;
-        return true;
-    }
-    if should_forward_to_sb_subscriptions_filter(state, key) {
-        state
-            .service_bus
-            .subscriptions_filter
-            .handle_event(&CtEvent::Key(key));
-        state.service_bus.subscriptions_cursor = 0;
-        return true;
-    }
-    // Subscription picker `/`-search box.
-    if should_forward_to_subscriptions_filter(state, key) {
-        state.subscription_filter.handle_event(&CtEvent::Key(key));
-        state.subscription_cursor = 0;
-        return true;
-    }
-    if should_forward_to_apim_apis_filter(state, key) {
-        state.apim.apis_filter.handle_event(&CtEvent::Key(key));
-        state.apim.apis_cursor = 0;
-        return true;
-    }
-    if should_forward_to_apim_operations_filter(state, key) {
-        state
-            .apim
-            .operations_filter
-            .handle_event(&CtEvent::Key(key));
-        state.apim.operations_cursor = 0;
-        return true;
-    }
-    false
 }
 
 /// Feed a bracketed paste into the focused text input, one synthesized
@@ -2134,95 +1951,6 @@ fn synthesized_keys(s: &str) -> impl Iterator<Item = crossterm::event::KeyEvent>
     })
 }
 
-/// True when the list filter is active *and* the key is something the input
-/// widget should consume. `Esc` / `Enter` are reserved for cancel / apply, and
-/// arrow / page-navigation keys must continue to steer the underlying list
-/// rather than moving the text cursor inside the search box.
-fn should_forward_to_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.list_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the subscription picker's `/`-search
-/// box. Only forwards while the picker has its filter focused; same Esc / Enter /
-/// arrow carve-outs so cancel / commit / nav still reach the dispatcher.
-fn should_forward_to_subscriptions_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::Subscriptions
-        && state.subscription_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the APIM APIs name filter. Only
-/// forwards while the apim-apis view has its filter box focused; same Esc /
-/// Enter / arrow carve-outs so cancel / commit / nav still reach the dispatcher.
-fn should_forward_to_apim_apis_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::ApimApis
-        && state.apim.apis_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_apim_apis_filter` for the APIM operations
-/// (routes) name filter.
-fn should_forward_to_apim_operations_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::ApimOperations
-        && state.apim.operations_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the logs view's less-style search
-/// box. Same carve-outs: arrows / page nav drive the underlying table so the
-/// user can scroll context around the live highlights while still typing.
-fn should_forward_to_logs_search(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.logs.search_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
 /// True when the command palette is active *and* the key is something the
 /// input widget should consume. `Esc` (cancel), `Enter` (execute), and
 /// `Tab` / `BackTab` (completion cycle) are reserved and handled directly by
@@ -2232,406 +1960,6 @@ fn should_forward_to_command(state: &AppState, key: crossterm::event::KeyEvent) 
         && !matches!(
             key.code,
             KeyCode::Esc | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the storage-blobs name filter.
-/// Only forwards while the blobs view has its filter box focused; same Esc /
-/// Enter carve-out so cancel / commit still reach the dispatcher.
-fn should_forward_to_blobs_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::StorageBlobs
-        && state.storage.blobs_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the storage-containers name
-/// filter. Only forwards while the containers view has its filter box
-/// focused; same Esc / Enter / arrow carve-outs so cancel / commit / nav
-/// still reach the dispatcher.
-fn should_forward_to_containers_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::StorageContainers
-        && state.storage.containers_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the storage-queues name filter;
-/// same carve-outs as [`should_forward_to_containers_filter`].
-fn should_forward_to_queues_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::StorageQueues
-        && state.storage.queues_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the storage-accounts name filter.
-/// Only forwards while the accounts view has its filter box focused; same
-/// Esc / Enter / arrow carve-outs so cancel / commit / nav still reach the
-/// dispatcher.
-fn should_forward_to_accounts_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::StorageAccounts
-        && state.storage.accounts_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the registries-list filter.
-fn should_forward_to_registries_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::Registries
-        && state.registry.registries_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the registry-repositories filter.
-fn should_forward_to_repositories_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::RegistryRepositories
-        && state.registry.repositories_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the registry-tags filter.
-fn should_forward_to_tags_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::RegistryTags
-        && state.registry.tags_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the logic-apps list filter.
-fn should_forward_to_logic_apps_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::LogicApps
-        && state.logic_apps.workflows_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the cosmos-accounts name filter.
-/// Mirror of `should_forward_to_filter` for the flat Azure SQL list filter.
-fn should_forward_to_sql_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::SqlResources
-        && state.sql.filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-fn should_forward_to_sql_audit_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::SqlAuditPrincipals
-        && state.sql.audit.principals_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-fn should_forward_to_cosmos_accounts_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::CosmosAccounts
-        && state.cosmos.accounts_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the cosmos-databases name filter.
-fn should_forward_to_cosmos_databases_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::CosmosDatabases
-        && state.cosmos.databases_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the cosmos-containers name filter.
-fn should_forward_to_cosmos_containers_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::CosmosContainers
-        && state.cosmos.containers_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the cosmos item-JSON filter.
-fn should_forward_to_cosmos_items_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::CosmosItem
-        && state.cosmos.items_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the key-vault list name filter.
-fn should_forward_to_key_vaults_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::KeyVaults
-        && state.key_vault.vaults_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the key-vault items name filter.
-fn should_forward_to_key_vault_items_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::KeyVaultItems
-        && state.key_vault.items_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the key-vault access-logs custom
-/// window input (`t`, e.g. "6m"). Up/Down aren't carved out — the input is a
-/// one-line value, not a filter steering a list underneath.
-fn should_forward_to_access_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::KeyVaultAccessLogs
-        && state.key_vault.access_window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_filter` for the app-registrations list filter.
-fn should_forward_to_app_reg_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::AppRegistrations
-        && state.app_reg.apps_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_access_window_input` for the app-registration
-/// sign-ins custom window input.
-fn should_forward_to_app_reg_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::AppRegistrationSignIns
-        && state.app_reg.sign_ins_window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_access_window_input` for the ACR access-logs
-/// custom window input.
-fn should_forward_to_registry_access_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::RegistryAccessLogs
-        && state.registry.access_window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_access_window_input` for the registries
-/// list's PULLS-column window input.
-fn should_forward_to_registry_pulls_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::Registries
-        && state.registry.pulls_window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_access_window_input` for the storage
-/// access-logs custom window input.
-fn should_forward_to_storage_access_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::StorageAccessLogs
-        && state.storage.access_window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_access_window_input` for the SQL audit views'
-/// custom window input.
-fn should_forward_to_sql_audit_window_input(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    matches!(state.view, View::SqlAuditPrincipals | View::SqlAuditEvents)
-        && state.sql.audit.window_input_active
-        && !matches!(key.code, KeyCode::Esc | KeyCode::Enter)
-}
-
-/// Mirror of `should_forward_to_filter` for the service-bus namespaces filter.
-fn should_forward_to_sb_namespaces_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::ServiceBusNamespaces
-        && state.service_bus.namespaces_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the service-bus entities filter
-/// (shared across the queues and topics lists).
-fn should_forward_to_sb_entities_filter(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
-    state.view == View::ServiceBusEntities
-        && state.service_bus.entities_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-        )
-}
-
-/// Mirror of `should_forward_to_filter` for the service-bus subscriptions filter.
-fn should_forward_to_sb_subscriptions_filter(
-    state: &AppState,
-    key: crossterm::event::KeyEvent,
-) -> bool {
-    state.view == View::ServiceBusSubscriptions
-        && state.service_bus.subscriptions_filter_active
-        && !matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Enter
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
         )
 }
 
@@ -2810,40 +2138,7 @@ fn decide_action(
     // Any text-input widget currently focused? While the user is typing into
     // one, printable keys must not fire global actions like `n` (next match)
     // or open a chord — they belong to the input field.
-    let input_focused = state.list_filter_active
-        || state.logs.search_active
-        || (state.view == View::Subscriptions && state.subscription_filter_active)
-        || (state.view == View::StorageBlobs && state.storage.blobs_filter_active)
-        || (state.view == View::StorageContainers && state.storage.containers_filter_active)
-        || (state.view == View::StorageQueues && state.storage.queues_filter_active)
-        || (state.view == View::StorageAccounts && state.storage.accounts_filter_active)
-        || (state.view == View::LogicApps && state.logic_apps.workflows_filter_active)
-        || (state.view == View::Registries && state.registry.registries_filter_active)
-        || (state.view == View::RegistryRepositories && state.registry.repositories_filter_active)
-        || (state.view == View::RegistryTags && state.registry.tags_filter_active)
-        || (state.view == View::CosmosAccounts && state.cosmos.accounts_filter_active)
-        || (state.view == View::CosmosDatabases && state.cosmos.databases_filter_active)
-        || (state.view == View::CosmosContainers && state.cosmos.containers_filter_active)
-        || (state.view == View::CosmosItem && state.cosmos.items_filter_active)
-        || (state.view == View::KeyVaults && state.key_vault.vaults_filter_active)
-        || (state.view == View::KeyVaultItems && state.key_vault.items_filter_active)
-        || (state.view == View::KeyVaultAccessLogs && state.key_vault.access_window_input_active)
-        || (state.view == View::AppRegistrations && state.app_reg.apps_filter_active)
-        || (state.view == View::AppRegistrationSignIns
-            && state.app_reg.sign_ins_window_input_active)
-        || (state.view == View::RegistryAccessLogs && state.registry.access_window_input_active)
-        || (state.view == View::Registries && state.registry.pulls_window_input_active)
-        || (state.view == View::StorageAccessLogs && state.storage.access_window_input_active)
-        || (state.view == View::ServiceBusNamespaces && state.service_bus.namespaces_filter_active)
-        || (state.view == View::ServiceBusEntities && state.service_bus.entities_filter_active)
-        || (state.view == View::ServiceBusSubscriptions
-            && state.service_bus.subscriptions_filter_active)
-        || (state.view == View::ApimApis && state.apim.apis_filter_active)
-        || (state.view == View::ApimOperations && state.apim.operations_filter_active)
-        || (state.view == View::SqlResources && state.sql.filter_active)
-        || (matches!(state.view, View::SqlAuditPrincipals | View::SqlAuditEvents)
-            && state.sql.audit.window_input_active)
-        || (state.view == View::SqlAuditPrincipals && state.sql.audit.principals_filter_active);
+    let input_focused = state.focus_kind().is_some();
 
     // First-key-of-chord? Stash and wait.
     if is_chord_starter(key, input_focused) {
@@ -2862,9 +2157,33 @@ fn apply_action(
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
 ) {
+    // A row-range yank is assembled here: it replays the cursor through the
+    // view, which the read-only `yank_target` path cannot do.
+    if action == Action::Yank && state.rows.tracks(state.view) && state.rows.selection().is_some() {
+        do_yank(state);
+        return;
+    }
     let consumed = view_handle(action, state);
     if !consumed {
         global_handle(action, state, auth, tx);
+    }
+    // Vim-style: any command other than a motion ends visual mode.
+    if !matches!(
+        action,
+        Action::MoveDown
+            | Action::MoveUp
+            | Action::HalfPageDown
+            | Action::HalfPageUp
+            | Action::GotoTop
+            | Action::GotoBottom
+            | Action::ToggleVisualLine
+            | Action::StartSearch
+            | Action::NextMatch
+            | Action::PrevMatch
+            | Action::OpenSelected
+            | Action::Noop
+    ) {
+        state.rows.visual_anchor = None;
     }
 
     // Side-effects: certain transitions require kicking off background loads.
@@ -2875,6 +2194,144 @@ fn apply_action(
 /// done here — view modules are `todo!()` until Lane 4 fills them in, so this
 /// will panic at runtime, but compile-time is fine and that's all Lane 3 owns.
 fn view_handle(action: Action, state: &mut AppState) -> bool {
+    // Text views share one pager: movement, search, selection and layered Esc
+    // are handled here, before the view's own handler.
+    if let Some(pager) = state.active_pager_mut() {
+        let outcome = pager.handle(action);
+        if let Some(msg) = outcome.status {
+            state.set_status(msg);
+        }
+        if outcome.consumed {
+            return true;
+        }
+    }
+    // Table / list views share row selection and a fallback search the same
+    // way (see `ui::rows`): cancel / commit keys first, then the view, then
+    // the keys the view left unclaimed.
+    rows_pre_handle(action, state)
+        || view_dispatch(action, state)
+        || rows_post_handle(action, state)
+}
+
+/// Row keys that outrank the view's own handler: while the fallback search
+/// box is open Enter commits it rather than opening the row, and Esc peels
+/// the search box, then a selection, then a committed query.
+fn rows_pre_handle(action: Action, state: &mut AppState) -> bool {
+    if !state.rows.tracks(state.view) {
+        return false;
+    }
+    if state.rows.search_active {
+        return match action {
+            Action::Back => {
+                state.rows.search_active = false;
+                state.rows.search_input.reset();
+                true
+            }
+            Action::OpenSelected => {
+                state.rows.search_active = false;
+                jump_to_row_match(state, 1, true);
+                true
+            }
+            // Arrows / paging keep steering the rows while typing.
+            _ => false,
+        };
+    }
+    if action == Action::Back {
+        if state.rows.visual_anchor.take().is_some() {
+            return true;
+        }
+        if !state.rows.query().is_empty() {
+            state.rows.search_input.reset();
+            return true;
+        }
+    }
+    // Enter with a selection would open one row and silently drop the rest.
+    action == Action::OpenSelected && state.rows.visual_anchor.is_some()
+}
+
+/// Row keys offered only after the view declined them — so a view with its
+/// own `/` filter keeps it, and the rest get search for free.
+fn rows_post_handle(action: Action, state: &mut AppState) -> bool {
+    if !state.rows.tracks(state.view) {
+        return false;
+    }
+    match action {
+        Action::ToggleVisualLine => {
+            state.rows.visual_anchor = match state.rows.visual_anchor {
+                Some(_) => None,
+                None => Some(state.rows.cursor()),
+            };
+            true
+        }
+        Action::StartSearch => {
+            state.rows.search_input.reset();
+            state.rows.search_active = true;
+            true
+        }
+        Action::NextMatch if !state.rows.query().is_empty() => {
+            jump_to_row_match(state, 1, false);
+            true
+        }
+        Action::PrevMatch if !state.rows.query().is_empty() => {
+            jump_to_row_match(state, -1, false);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Move the view's cursor to the next / previous row matching the fallback
+/// search query.
+fn jump_to_row_match(state: &mut AppState, direction: i32, inclusive: bool) {
+    if state.rows.query().is_empty() {
+        return;
+    }
+    let from = state.rows.cursor();
+    match state.rows.find(from, direction, inclusive) {
+        Some(target) => move_row_cursor(state, from, target),
+        None => {
+            let msg = format!("no match for /{}", state.rows.query());
+            state.set_status(msg);
+        }
+    }
+}
+
+/// Walk the on-screen view's cursor from row `from` to row `to` by replaying
+/// `j` / `k` through its own handler — every view already clamps and scrolls
+/// correctly there, so no per-view cursor plumbing is needed.
+fn move_row_cursor(state: &mut AppState, from: usize, to: usize) {
+    let step = if to >= from {
+        Action::MoveDown
+    } else {
+        Action::MoveUp
+    };
+    for _ in 0..from.abs_diff(to) {
+        view_dispatch(step, state);
+    }
+}
+
+/// `y` over a visual-line selection: each selected row's normal `y` payload,
+/// one per line, top to bottom. The cursor ends where it started.
+fn row_range_yank(state: &mut AppState) -> Option<String> {
+    if !state.rows.tracks(state.view) {
+        return None;
+    }
+    let (lo, hi) = state.rows.selection()?;
+    let cursor = state.rows.cursor().clamp(lo, hi);
+    let mut parts = Vec::with_capacity(hi - lo + 1);
+    move_row_cursor(state, cursor, lo);
+    parts.push(yank_target(state));
+    for _ in lo..hi {
+        view_dispatch(Action::MoveDown, state);
+        parts.push(yank_target(state));
+    }
+    move_row_cursor(state, hi, cursor);
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// The per-view handler table, with none of the shared layers.
+fn view_dispatch(action: Action, state: &mut AppState) -> bool {
     match state.view {
         View::Subscriptions => crate::ui::views::subscriptions::handle(action, state),
         View::List => crate::ui::views::list::handle(action, state),
@@ -3307,7 +2764,7 @@ fn handle_exec_picker_key(state: &mut AppState, key: crossterm::event::KeyEvent)
 /// system clipboard via OSC52, and post a status hint. No-op (with a status
 /// hint) if there's nothing meaningful to copy.
 fn do_yank(state: &mut AppState) {
-    let target = yank_target(state);
+    let target = row_range_yank(state).or_else(|| yank_target(state));
     let Some(text) = target else {
         state.set_status("nothing to copy");
         return;
@@ -3324,6 +2781,10 @@ fn do_yank(state: &mut AppState) {
     if state.view == View::Logs {
         state.logs.visual_anchor = None;
     }
+    if let Some(pager) = state.active_pager_mut() {
+        pager.clear_selection();
+    }
+    state.rows.visual_anchor = None;
 }
 
 /// Compute the contextual portal URL for the current view and hand it to the
@@ -3820,6 +3281,10 @@ fn percent_encode(s: &str) -> String {
 /// view prefers the displayed error (when the table is empty / the error
 /// banner is showing) and otherwise the highlighted log line.
 fn yank_target(state: &AppState) -> Option<String> {
+    // A visual selection in a text view wins over the view's default payload.
+    if let Some(selection) = state.active_pager().and_then(|p| p.selection_text()) {
+        return Some(selection);
+    }
     match state.view {
         View::Logs => yank_from_logs(state),
         View::LogDetail => crate::ui::views::logs_detail::selected_line(state)
@@ -5051,7 +4516,7 @@ fn kick_off_loads_for_view(
                     if force {
                         state.storage.messages.remove(&key);
                         state.storage.messages_error.remove(&key);
-                        state.storage.messages_scroll = 0;
+                        state.storage.messages_pager.reset();
                     }
                     state.storage.messages_pending.insert(key);
                     spawn_peek_storage_queue(auth.clone(), acc.name, queue, tx.clone());
@@ -10205,30 +9670,30 @@ mod tests {
         let mut state = fresh_state();
 
         // Filter inactive: nothing should be forwarded, even printable keys.
-        assert!(!should_forward_to_filter(&state, k('a')));
+        assert!(!focused_input_takes(&state, k('a')));
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!should_forward_to_filter(&state, esc));
-        assert!(!should_forward_to_filter(&state, enter));
+        assert!(!focused_input_takes(&state, esc));
+        assert!(!focused_input_takes(&state, enter));
 
         // Filter active: printable keys forward; Esc/Enter still reach the
         // dispatcher; arrows / page nav stay with the dispatcher so they can
         // drive the underlying list.
         state.list_filter_active = true;
-        assert!(should_forward_to_filter(&state, k('a')));
-        assert!(should_forward_to_filter(&state, k('/')));
+        assert!(focused_input_takes(&state, k('a')));
+        assert!(focused_input_takes(&state, k('/')));
         let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
-        assert!(should_forward_to_filter(&state, backspace));
-        assert!(!should_forward_to_filter(&state, esc));
-        assert!(!should_forward_to_filter(&state, enter));
+        assert!(focused_input_takes(&state, backspace));
+        assert!(!focused_input_takes(&state, esc));
+        assert!(!focused_input_takes(&state, enter));
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let pgdn = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
         let pgup = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
-        assert!(!should_forward_to_filter(&state, down));
-        assert!(!should_forward_to_filter(&state, up));
-        assert!(!should_forward_to_filter(&state, pgdn));
-        assert!(!should_forward_to_filter(&state, pgup));
+        assert!(!focused_input_takes(&state, down));
+        assert!(!focused_input_takes(&state, up));
+        assert!(!focused_input_takes(&state, pgdn));
+        assert!(!focused_input_takes(&state, pgup));
     }
 
     #[test]
@@ -11899,5 +11364,313 @@ mod tests {
         apply_registry_access_page(&mut state, &auth, &tx, generation, true, Err("boom".into()));
         assert_eq!(state.registry.access_events.as_ref().unwrap().len(), len);
         assert!(state.registry.access_error.is_none());
+    }
+
+    /// Feed one key through the same three steps as the event loop: focused
+    /// text input, then keymap, then view / global handlers.
+    fn press(
+        state: &mut AppState,
+        input: &mut InputState,
+        key: KeyEvent,
+        auth: &AzureAuth,
+        tx: &UnboundedSender<AppEvent>,
+    ) {
+        state.rows.sync_view(state.view);
+        if forward_to_focused_text_input(state, key) {
+            return;
+        }
+        let action = decide_action(input, key, state);
+        if action != Action::Noop {
+            apply_action(action, state, auth, tx);
+        }
+    }
+
+    #[tokio::test]
+    async fn log_line_detail_gets_search_select_and_yank_from_the_shared_pager() {
+        // Regression: `/` on a single log line did nothing — the view only
+        // knew how to scroll. Drive real key events end to end.
+        let auth = AzureAuth::demo();
+        let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut input = InputState::default();
+        let theme = Theme::catppuccin_mocha();
+        let (mut state, id) = state_with_log_resource();
+        let mut line = log_line(1, "request failed");
+        line.fields = vec![
+            ("TraceId".into(), "abc".into()),
+            ("Verb".into(), "GET".into()),
+            ("Route".into(), "/any/json".into()),
+        ];
+        state.logs.by_resource.insert(id, vec![line]);
+        state.view = View::LogDetail;
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |state: &AppState| {
+            term.draw(|f| dispatch_view(f, f.area(), state, &theme))
+                .unwrap();
+            format!("{:?}", term.backend().buffer())
+        };
+        draw(&state);
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        // `/` focuses the box; every letter — including ones that are
+        // bindings elsewhere (`y`, `j`, `n`, `V`) — is typed, not dispatched.
+        for c in "/".chars() {
+            press(&mut state, &mut input, k(c), &auth, &tx);
+        }
+        assert!(state.logs.detail_pager.search_active());
+        for c in "any/json".chars() {
+            press(&mut state, &mut input, k(c), &auth, &tx);
+        }
+        assert_eq!(state.view, View::LogDetail);
+        assert!(draw(&state).contains("/any/json"));
+
+        // Enter commits and lands the cursor on the matching line.
+        press(&mut state, &mut input, enter, &auth, &tx);
+        assert!(!state.logs.detail_pager.search_active());
+        assert!(
+            draw(&state).contains("Esc clear"),
+            "committed query bar missing"
+        );
+        for c in "V".chars() {
+            press(&mut state, &mut input, k(c), &auth, &tx);
+        }
+        assert_eq!(
+            yank_target(&state).as_deref().map(str::trim_end),
+            Some("Route:   /any/json")
+        );
+
+        // `k` extends the selection upwards; `y`'s payload follows it.
+        for c in "k".chars() {
+            press(&mut state, &mut input, k(c), &auth, &tx);
+        }
+        draw(&state);
+        let selection = yank_target(&state).unwrap();
+        assert!(
+            selection.starts_with("Verb:") && selection.contains("\nRoute:"),
+            "got: {selection}"
+        );
+
+        // Esc peels selection, then the query, and only then leaves the view.
+        press(&mut state, &mut input, esc, &auth, &tx);
+        assert_eq!(state.view, View::LogDetail);
+        assert!(yank_target(&state)
+            .unwrap()
+            .contains("message: request failed"));
+        press(&mut state, &mut input, esc, &auth, &tx);
+        assert_eq!(state.view, View::LogDetail);
+        assert!(
+            !draw(&state).contains("Esc clear"),
+            "search bar still shown"
+        );
+        press(&mut state, &mut input, esc, &auth, &tx);
+        assert_eq!(state.view, View::Logs);
+    }
+
+    /// Shared harness for the row-view tests: draw through the real view
+    /// dispatcher, press keys through the real event path.
+    struct Rig {
+        state: AppState,
+        input: InputState,
+        auth: AzureAuth,
+        tx: UnboundedSender<AppEvent>,
+        term: ratatui::Terminal<ratatui::backend::TestBackend>,
+    }
+
+    impl Rig {
+        fn new(state: AppState) -> Self {
+            let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
+            let mut rig = Rig {
+                state,
+                input: InputState::default(),
+                auth: AzureAuth::demo(),
+                tx,
+                term: ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap(),
+            };
+            rig.draw();
+            rig
+        }
+        fn draw(&mut self) -> String {
+            let theme = Theme::catppuccin_mocha();
+            let state = &self.state;
+            self.term
+                .draw(|f| dispatch_view(f, f.area(), state, &theme))
+                .unwrap();
+            format!("{:?}", self.term.backend().buffer())
+        }
+        /// Press each key in turn, redrawing after every one like the loop.
+        fn keys(&mut self, keys: &[KeyEvent]) -> String {
+            let mut screen = String::new();
+            for &key in keys {
+                press(&mut self.state, &mut self.input, key, &self.auth, &self.tx);
+                screen = self.draw();
+            }
+            screen
+        }
+        fn typed(&mut self, s: &str) -> String {
+            let keys: Vec<KeyEvent> = s.chars().map(k).collect();
+            self.keys(&keys)
+        }
+    }
+
+    const ENTER: KeyEvent = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    const ESC: KeyEvent = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+    #[tokio::test]
+    async fn visual_select_yanks_a_row_range_in_a_filterable_list() {
+        let subs: Vec<String> = crate::azure::demo::subscriptions()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let accounts = crate::azure::demo::storage_accounts(&subs);
+        assert!(accounts.len() >= 3, "demo needs a few accounts for a range");
+        let mut state = fresh_state();
+        state.view = View::StorageAccounts;
+        state.storage.accounts = Some(accounts);
+        let mut rig = Rig::new(state);
+        // Rows are sorted for display; read the on-screen order back.
+        let ids: Vec<String> = rig
+            .state
+            .storage
+            .filtered_accounts()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+
+        // V on row 1, extend to row 2: `y` yields both rows' normal payload.
+        rig.typed("jVj");
+        assert_eq!(rig.state.rows.selection(), Some((1, 2)));
+        assert_eq!(
+            row_range_yank(&mut rig.state),
+            Some(format!("{}\n{}", ids[1], ids[2]))
+        );
+        assert_eq!(rig.state.storage.accounts_cursor, 2, "cursor is restored");
+
+        // Selecting upwards past the anchor still yanks top to bottom.
+        rig.typed("kk");
+        assert_eq!(rig.state.rows.selection(), Some((0, 1)));
+        assert_eq!(
+            row_range_yank(&mut rig.state),
+            Some(format!("{}\n{}", ids[0], ids[1]))
+        );
+
+        // Enter must not open one row out of a selection; Esc cancels the
+        // selection without leaving the view.
+        rig.keys(&[ENTER]);
+        assert_eq!(rig.state.view, View::StorageAccounts);
+        rig.keys(&[ESC]);
+        assert_eq!(rig.state.rows.selection(), None);
+        assert_eq!(rig.state.view, View::StorageAccounts);
+
+        // The view's own `/` filter is untouched by the shared fallback.
+        rig.typed("V/");
+        assert!(rig.state.storage.accounts_filter_active);
+        assert!(!rig.state.rows.search_active);
+        rig.typed("x");
+        assert_eq!(rig.state.rows.selection(), None, "filtering drops it");
+    }
+
+    #[tokio::test]
+    async fn tables_without_a_filter_get_search_with_n_and_shift_n() {
+        let subs: Vec<String> = crate::azure::demo::subscriptions()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let workflow = crate::azure::demo::logic_apps(&subs).remove(0);
+        let runs = crate::azure::demo::logic_app_runs(&workflow);
+        // Search what the table shows: failed runs carry "ActionFailed" in
+        // the error column. Typed lowercase — matching is case-insensitive.
+        let hits: Vec<usize> = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.error.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(hits.len() >= 2 && hits[0] > 0, "demo runs: {hits:?}");
+        let mut state = fresh_state();
+        state.view = View::LogicAppRuns;
+        state
+            .logic_apps
+            .runs
+            .insert(workflow.id.clone(), runs.clone());
+        state.logic_apps.selected_workflow = Some(workflow);
+        let mut rig = Rig::new(state);
+
+        // `/` used to be dead here. Letters that are bindings elsewhere (`n`,
+        // `l`, `e`, `f`…) are typed into the box, not dispatched.
+        rig.typed("/");
+        assert!(rig.state.rows.search_active);
+        let screen = rig.typed("actionfailed");
+        assert_eq!(rig.state.view, View::LogicAppRuns);
+        assert!(screen.contains("/actionfailed"), "search bar missing");
+
+        // Enter commits and moves the real cursor; it does not open the run.
+        let screen = rig.keys(&[ENTER]);
+        assert_eq!(rig.state.view, View::LogicAppRuns);
+        assert!(!rig.state.rows.search_active);
+        assert_eq!(rig.state.logic_apps.runs_cursor, hits[0]);
+        assert!(
+            screen.contains(&format!("row 1/{}", hits.len())),
+            "match readout missing"
+        );
+
+        // n / N step through the matches and wrap, including rows that were
+        // off screen when the search started.
+        rig.typed("n");
+        assert_eq!(rig.state.logic_apps.runs_cursor, hits[1]);
+        rig.typed("N");
+        assert_eq!(rig.state.logic_apps.runs_cursor, hits[0]);
+        rig.typed("N");
+        assert_eq!(rig.state.logic_apps.runs_cursor, *hits.last().unwrap());
+
+        // Esc clears the query first, and only then leaves the view.
+        let screen = rig.keys(&[ESC]);
+        assert_eq!(rig.state.view, View::LogicAppRuns);
+        assert!(!screen.contains("Esc clear"));
+        rig.keys(&[ESC]);
+        assert_ne!(rig.state.view, View::LogicAppRuns);
+    }
+
+    #[tokio::test]
+    async fn hand_painted_lists_share_selection_and_search() {
+        let mut state = fresh_state();
+        state.resources = vec![Resource {
+            id: "/gw".into(),
+            name: "gw".into(),
+            kind: crate::azure::resources::ResourceKind::AppGateway,
+            location: "westeurope".into(),
+            resource_group: "rg".into(),
+            subscription_id: "sub".into(),
+            state: None,
+            created_at: None,
+            modified_at: None,
+            meta: Default::default(),
+        }];
+        state.list_cursor = 0;
+        state.view = View::AppGatewayBackends;
+        let pools = crate::azure::demo::appgw_backends("/gw");
+        let last_pool = pools.last().unwrap().name.clone();
+        state.appgw.pools.insert("/gw".into(), pools);
+        let mut rig = Rig::new(state);
+
+        rig.typed("/");
+        assert!(rig.state.rows.search_active);
+        rig.typed(&last_pool);
+        rig.keys(&[ENTER]);
+        assert!(
+            rig.state.appgw.cursor > 0,
+            "cursor did not jump to the match"
+        );
+        let at_match = rig.state.appgw.cursor;
+
+        rig.typed("Vk");
+        assert_eq!(rig.state.rows.selection(), Some((at_match - 1, at_match)));
+        // Leaving for another view drops both the selection and the query.
+        rig.keys(&[ESC, ESC, ESC]);
+        assert_ne!(rig.state.view, View::AppGatewayBackends);
+        rig.state.rows.sync_view(rig.state.view);
+        assert_eq!(rig.state.rows.selection(), None);
+        assert!(rig.state.rows.query().is_empty());
     }
 }

@@ -17,7 +17,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::azure::key_vault_logs::AccessWindow;
@@ -337,10 +337,18 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
                 .row_highlight_style(theme.selection())
                 .highlight_symbol("▍ ")
                 .column_spacing(2);
-            let mut ts = TableState::default().with_offset(audit.view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, body_area, &mut ts);
-            audit.view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                body_area,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: rows.len() + silent.len(),
+                    view_top: &audit.view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 
@@ -562,17 +570,26 @@ fn render_events(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 .row_highlight_style(theme.selection())
                 .highlight_symbol("▍ ")
                 .column_spacing(2);
-            let mut ts = TableState::default().with_offset(audit.events_view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, body_area, &mut ts);
-            audit.events_view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                body_area,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: rows.len(),
+                    view_top: &audit.events_view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 
     events_footer(frame, chunks[1], state, theme);
 }
 
-const DETAIL_FOOTER: &str = "j/k scroll  y yank statement  Esc back  ? help";
+const DETAIL_FOOTER: &str =
+    "j/k move  / search  n/N match  V select  y yank statement  Esc back  ? help";
 
 /// Full-screen single-event detail: every field, the complete statement with
 /// its original line breaks (wrapped, scrollable), and
@@ -699,10 +716,7 @@ fn render_event_detail(frame: &mut Frame, area: Rect, state: &AppState, theme: &
         }
     }
 
-    let p = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((audit.detail_scroll, 0));
-    frame.render_widget(p, inner);
+    audit.detail_pager.render(frame, inner, &lines, theme);
     render_footer(frame, chunks[1], DETAIL_FOOTER, theme);
 }
 
@@ -1147,7 +1161,7 @@ fn handle_events(action: Action, state: &mut AppState) -> bool {
     match action {
         Action::OpenSelected => {
             if selected_event(state).is_some() {
-                state.sql.audit.detail_scroll = 0;
+                state.sql.audit.detail_pager.reset();
                 state.view = View::SqlAuditEventDetail;
             }
             return true;
@@ -1256,32 +1270,12 @@ fn cycle_action(state: &mut AppState, direction: i32) {
     state.sql.audit.events_view_top.set(0);
 }
 
-/// Event-detail leaf: scroll and leave — everything else is inert.
+/// Event-detail leaf: movement, search, selection and yank live in the shared
+/// pager (see `AppState::active_pager`); only leaving is handled here.
 fn handle_event_detail(action: Action, state: &mut AppState) -> bool {
-    let audit = &mut state.sql.audit;
     match action {
-        Action::MoveDown => {
-            audit.detail_scroll = audit.detail_scroll.saturating_add(1);
-            true
-        }
-        Action::MoveUp => {
-            audit.detail_scroll = audit.detail_scroll.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            audit.detail_scroll = audit.detail_scroll.saturating_add(HALF_PAGE as u16);
-            true
-        }
-        Action::HalfPageUp => {
-            audit.detail_scroll = audit.detail_scroll.saturating_sub(HALF_PAGE as u16);
-            true
-        }
-        Action::GotoTop => {
-            audit.detail_scroll = 0;
-            true
-        }
         Action::Back => {
-            audit.detail_scroll = 0;
+            state.sql.audit.detail_pager.reset();
             state.view = View::SqlAuditEvents;
             true
         }
@@ -1513,12 +1507,13 @@ mod tests {
         // Yank includes statement and the error info.
         let y = yank_text(&state).unwrap();
         assert!(y.contains("sys.users") && y.contains("Invalid object name"));
-        // j scrolls, Esc returns to the events table.
-        assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.sql.audit.detail_scroll, 1);
+        // j moves the shared pager's cursor, Esc returns to the events table.
+        let pager = state.active_pager_mut().expect("event detail has a pager");
+        assert!(pager.handle(Action::MoveDown).consumed);
+        assert_eq!(pager.cursor(), 1);
         assert!(handle(Action::Back, &mut state));
         assert_eq!(state.view, View::SqlAuditEvents);
-        assert_eq!(state.sql.audit.detail_scroll, 0);
+        assert_eq!(state.sql.audit.detail_pager.cursor(), 0);
     }
 
     #[test]

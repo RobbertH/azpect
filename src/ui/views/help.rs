@@ -26,7 +26,13 @@ const NAVIGATION: Section = (
         ("g g", "go to top"),
         ("G", "go to bottom"),
         ("Ctrl-d / Ctrl-u", "half page down / up"),
-        ("Esc", "clear search, else back"),
+        (
+            "/",
+            "filter (name lists) or search (logs, tables, text views)",
+        ),
+        ("n / N", "next / prev search match"),
+        ("V", "visual-line select; y yanks the selection"),
+        ("Esc", "close search / selection, else back"),
     ],
 );
 
@@ -67,9 +73,6 @@ const DETAIL_LOGS: Section = (
         ),
         ("x", "reveal / hide env var values (env vars)"),
         ("Ctrl-e / Ctrl-n", "edit / add env var (env vars)"),
-        ("/", "search (logs)"),
-        ("n / N", "next / prev match (logs)"),
-        ("V", "visual-line select for yank (logs)"),
         ("l", "open logs (detail)"),
         (
             "Requests",

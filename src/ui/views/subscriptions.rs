@@ -113,7 +113,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
         // "All subscriptions" row.
         {
-            let selected = cursor == 0;
+            state.rows.track(
+                crate::ui::state::View::Subscriptions,
+                cursor,
+                filtered.len() + 1,
+            );
+            let selected = state.rows.selects(0, cursor);
             let pad = format!("{:<width$}", ALL_LABEL, width = max_name);
             let mut spans = vec![
                 Span::raw(if selected { " ▍ " } else { "   " }),
@@ -134,7 +139,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
 
         for (i, sub) in filtered.iter().enumerate() {
-            let selected = cursor == i + 1;
+            let selected = state.rows.selects(i + 1, cursor);
             let name = truncate_right(&sub.display_name, max_name);
             let pad_name = format!("{:<width$}", name, width = max_name);
             let state_color = match sub.state.as_str() {

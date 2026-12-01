@@ -1,7 +1,7 @@
 //! Message content viewer for one Logic App run action / trigger firing: the
 //! downloaded `inputs` and `outputs` payloads, pretty-printed (the backend
-//! already formats JSON), in one scrollable pane. Same slicing scroll engine
-//! as `cosmos_item.rs` — render cost stays O(viewport).
+//! already formats JSON), in one pane driven by the shared
+//! [`crate::ui::pager::Pager`].
 
 #![allow(dead_code, unused_variables)]
 
@@ -16,13 +16,9 @@ use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
-const FOOTER_HINT: &str = "j/k scroll  g/G top/bottom  Esc back  r refresh  y yank  ? help";
-const HALF_PAGE: u16 = 10;
+const FOOTER_EXTRA: &str = "  Esc back  r refresh  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    // Reset first so `j`/`G` are no-ops on the placeholder/error branches; the
-    // content branch below overwrites it with the real ceiling.
-    state.scroll_max.set(0);
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
     let Some(source) = state.logic_apps.selected_content.as_ref() else {
@@ -92,18 +88,8 @@ fn render_content(
     theme: &Theme,
 ) {
     let text = format_content_text(content);
-    let all: Vec<&str> = text.lines().collect();
-    let view_h = area.height.max(1) as usize;
-    // Slice to the visible window (no `.scroll()`): handing ratatui a large
-    // offset makes `Paragraph` wrap every line above the window each frame.
-    let max_scroll = all.len().saturating_sub(view_h);
-    state
-        .scroll_max
-        .set(max_scroll.min(u16::MAX as usize) as u16);
-    let start = (state.logic_apps.content_scroll as usize).min(max_scroll);
-    let end = (start + view_h).min(all.len());
-    let lines: Vec<Line> = all[start..end]
-        .iter()
+    let lines: Vec<Line> = text
+        .lines()
         .map(|l| {
             // Section separators get the accent color so inputs/outputs are
             // scannable while scrolling through a long payload.
@@ -115,8 +101,10 @@ fn render_content(
             Line::from(Span::styled(l.to_string(), style))
         })
         .collect();
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    state
+        .logic_apps
+        .content_pager
+        .render(frame, area, &lines, theme);
 }
 
 /// The pane text: an `inputs` section and an `outputs` section, each either
@@ -133,7 +121,7 @@ fn format_content_text(content: &ActionContent) -> String {
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
     let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
+        format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(p, area);
@@ -150,51 +138,10 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     ))
 }
 
+/// Movement, search, selection and yank all live in the shared pager (see
+/// `AppState::active_pager`); the view has no keys of its own.
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let max_scroll = state.scroll_max.get();
-    match action {
-        Action::MoveDown => {
-            state.logic_apps.content_scroll = state
-                .logic_apps
-                .content_scroll
-                .saturating_add(1)
-                .min(max_scroll);
-            true
-        }
-        Action::MoveUp => {
-            state.logic_apps.content_scroll = state
-                .logic_apps
-                .content_scroll
-                .min(max_scroll)
-                .saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            state.logic_apps.content_scroll = state
-                .logic_apps
-                .content_scroll
-                .saturating_add(HALF_PAGE)
-                .min(max_scroll);
-            true
-        }
-        Action::HalfPageUp => {
-            state.logic_apps.content_scroll = state
-                .logic_apps
-                .content_scroll
-                .min(max_scroll)
-                .saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.logic_apps.content_scroll = 0;
-            true
-        }
-        Action::GotoBottom => {
-            state.logic_apps.content_scroll = max_scroll;
-            true
-        }
-        _ => false,
-    }
+    false
 }
 
 #[cfg(test)]
@@ -272,12 +219,18 @@ mod tests {
             },
         );
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        assert!(handle(Action::GotoBottom, &mut state));
-        let max = state.scroll_max.get();
-        assert!(max > 0, "long content must publish a scroll ceiling");
-        assert_eq!(state.logic_apps.content_scroll, max);
-        assert!(handle(Action::MoveUp, &mut state));
-        assert_eq!(state.logic_apps.content_scroll, max - 1);
+        let pager = state.active_pager_mut().expect("content view has a pager");
+        assert!(pager.handle(Action::GotoBottom).consumed);
+        let last = pager.cursor();
+        assert!(last > 90, "G must land on the last line, got {last}");
+        assert!(pager.handle(Action::MoveUp).consumed);
+        assert_eq!(pager.cursor(), last - 1);
+        term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
+        let buf = format!("{:?}", term.backend().buffer());
+        assert!(
+            buf.contains("(none)"),
+            "the tail of the pane must be on screen"
+        );
     }
 
     #[test]

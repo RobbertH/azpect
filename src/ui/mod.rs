@@ -4,6 +4,8 @@ pub mod app;
 pub mod breadcrumb;
 pub mod clipboard;
 pub mod events;
+pub mod pager;
+pub mod rows;
 pub mod state;
 pub mod theme;
 pub mod views;

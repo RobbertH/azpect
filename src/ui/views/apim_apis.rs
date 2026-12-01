@@ -176,6 +176,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             let rows_area = parts[1];
 
             let cursor = state.apim.apis_cursor.min(filtered.len() - 1);
+            state
+                .rows
+                .track(crate::ui::state::View::ApimApis, cursor, filtered.len());
             let visible = rows_area.height as usize;
             let scroll = edge_scroll(&state.apim.apis_view_top, cursor, filtered.len(), visible);
 
@@ -194,7 +197,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .skip(scroll)
                 .take(visible)
                 .map(|(i, api)| {
-                    let selected = i == cursor;
+                    let selected = state.rows.selects(i, cursor);
                     let name = format!(
                         "{:<w$}",
                         truncate_right(&api.display_name, NAME_COL_WIDTH),

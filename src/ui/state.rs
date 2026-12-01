@@ -863,7 +863,7 @@ pub struct ApimCache {
     pub policy: HashMap<String, Option<String>>,
     pub policy_pending: HashSet<String>,
     pub policy_error: HashMap<String, String>,
-    pub policy_scroll: u16,
+    pub policy_pager: crate::ui::pager::Pager,
     pub selected_operation_id: Option<String>,
 }
 
@@ -1029,7 +1029,7 @@ pub struct StorageCache {
     pub blob_preview: HashMap<String, crate::azure::storage::BlobPreview>,
     pub blob_preview_pending: HashSet<String>,
     pub blob_preview_error: HashMap<String, String>,
-    pub blob_preview_scroll: u16,
+    pub blob_preview_pager: crate::ui::pager::Pager,
 
     /// Queues (with approximate message counts) keyed by storage account
     /// resource id. A missing-count reason rides inside the listing.
@@ -1050,7 +1050,7 @@ pub struct StorageCache {
     pub messages: HashMap<String, Vec<crate::azure::storage::QueueMessage>>,
     pub messages_pending: HashSet<String>,
     pub messages_error: HashMap<String, String>,
-    pub messages_scroll: u16,
+    pub messages_pager: crate::ui::pager::Pager,
 
     // -- access-logs view (`l` on an account or container) -----------------
     // Mirrors `KeyVaultCache` / `RegistryCache`'s access-log block
@@ -1882,8 +1882,8 @@ pub struct LogicAppsCache {
     pub content: HashMap<String, crate::azure::logic_apps::ActionContent>,
     pub content_pending: HashSet<String>,
     pub content_error: HashMap<String, String>,
-    /// Vertical scroll offset inside the content pane.
-    pub content_scroll: u16,
+    /// Cursor, search and selection inside the content pane.
+    pub content_pager: crate::ui::pager::Pager,
     /// Source pinned by Enter in the run-detail / trigger-history views.
     pub selected_content: Option<LogicContentSource>,
 }
@@ -2544,8 +2544,8 @@ pub struct SqlAuditState {
     /// session noise to leave just the queries (or just the logins). Unlike
     /// `events_errors_only` this narrows the cached page, not the query.
     pub events_action_filter: Option<String>,
-    /// Vertical scroll inside the event detail view (long statements wrap).
-    pub detail_scroll: u16,
+    /// Cursor, search and selection inside the event detail view.
+    pub detail_pager: crate::ui::pager::Pager,
     /// An *older-than* page is in flight (scroll-past-bottom fetch). Distinct
     /// from `events_pending` so the body doesn't wipe back to "loading" while
     /// appending — mirrors `LogsCache::loading_more`.
@@ -2592,7 +2592,7 @@ impl Default for SqlAuditState {
             events_view_top: Cell::new(0),
             events_errors_only: false,
             events_action_filter: None,
-            detail_scroll: 0,
+            detail_pager: Default::default(),
             events_loading_more: false,
             events_fetch_older: false,
         }
@@ -2802,8 +2802,8 @@ pub struct LogsCache {
     /// When true, render the source and message columns as multi-line wrapped
     /// text so long values are fully visible (row heights expand). Toggled with `w`.
     pub wrap: bool,
-    /// Vertical scroll offset (in lines) for the log-detail view.
-    pub detail_scroll: u16,
+    /// Cursor, search and selection for the log-detail view.
+    pub detail_pager: crate::ui::pager::Pager,
     /// Horizontal column offset (in characters) applied to the source and
     /// message columns when `wrap` is OFF. Lets the user scroll long lines
     /// past the column boundary with `h`/`l`. No-op when `wrap` is ON because
@@ -3051,6 +3051,9 @@ pub struct AppState {
     /// sentinel where `k` decrements invisibly for thousands of presses.
     /// `Cell` because render holds `&AppState`.
     pub scroll_max: Cell<u16>,
+    /// Shared row selection / fallback search for every table view — see
+    /// [`crate::ui::rows`].
+    pub rows: crate::ui::rows::RowSelect,
 
     pub metrics: MetricsCache,
     pub health: HealthCache,
@@ -3135,7 +3138,336 @@ pub struct AppState {
     pub input_suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// How a focused text box shares the keyboard with the content under it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputKind {
+    /// A `/` filter or search over rows: `Esc` / `Enter` cancel / apply, and
+    /// arrows / paging keep steering the rows underneath.
+    Filter,
+    /// A value prompt (custom time window): only `Esc` / `Enter` are reserved.
+    Value,
+}
+
+/// The text box that currently owns printable keys — see
+/// [`AppState::focused_input`].
+pub struct FocusedInput<'a> {
+    pub input: &'a mut Input,
+    pub kind: InputKind,
+    /// Row cursor to send back to the top when the text changes (a narrowing
+    /// filter must never leave the cursor past the end of its match list).
+    pub cursor: Option<&'a mut usize>,
+    /// Same, for views that scroll by offset instead of by row cursor.
+    pub scroll: Option<&'a mut u16>,
+}
+
+/// Every text box in the app, in priority order: which view it belongs to
+/// (`_` = any), the flag that says it has focus, the input, and what to reset
+/// when its text changes.
+///
+/// This is the single registration point for text boxes — the event loop's
+/// key forwarding, bracketed paste and "is the user typing?" checks all read
+/// it through [`AppState::focus_kind`] / [`AppState::focused_input`], so a
+/// box listed here cannot be half wired. (Text *views* register a pager in
+/// [`AppState::active_pager`] instead and get their search box from that.)
+macro_rules! text_inputs {
+    ($s:ident, $visit:ident) => {
+        $visit!(_, $s.list_filter_active, $s.list_filter, Filter, cursor $s.list_cursor);
+        $visit!(_, $s.logs.search_active, $s.logs.search_input, Filter, none);
+        $visit!(_, $s.rows.search_active, $s.rows.search_input, Filter, none);
+        $visit!(
+            View::KeyVaultAccessLogs,
+            $s.key_vault.access_window_input_active,
+            $s.key_vault.access_window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::RegistryAccessLogs,
+            $s.registry.access_window_input_active,
+            $s.registry.access_window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::Registries,
+            $s.registry.pulls_window_input_active,
+            $s.registry.pulls_window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::StorageAccessLogs,
+            $s.storage.access_window_input_active,
+            $s.storage.access_window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::SqlAuditPrincipals | View::SqlAuditEvents,
+            $s.sql.audit.window_input_active,
+            $s.sql.audit.window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::AppRegistrationSignIns,
+            $s.app_reg.sign_ins_window_input_active,
+            $s.app_reg.sign_ins_window_input,
+            Value,
+            none
+        );
+        $visit!(
+            View::StorageBlobs,
+            $s.storage.blobs_filter_active,
+            $s.storage.blobs_filter,
+            Filter,
+            cursor $s.storage.blobs_cursor
+        );
+        $visit!(
+            View::StorageQueues,
+            $s.storage.queues_filter_active,
+            $s.storage.queues_filter,
+            Filter,
+            cursor $s.storage.queues_cursor
+        );
+        $visit!(
+            View::StorageContainers,
+            $s.storage.containers_filter_active,
+            $s.storage.containers_filter,
+            Filter,
+            cursor $s.storage.containers_cursor
+        );
+        $visit!(
+            View::StorageAccounts,
+            $s.storage.accounts_filter_active,
+            $s.storage.accounts_filter,
+            Filter,
+            cursor $s.storage.accounts_cursor
+        );
+        $visit!(
+            View::Registries,
+            $s.registry.registries_filter_active,
+            $s.registry.registries_filter,
+            Filter,
+            cursor $s.registry.registries_cursor
+        );
+        $visit!(
+            View::RegistryRepositories,
+            $s.registry.repositories_filter_active,
+            $s.registry.repositories_filter,
+            Filter,
+            cursor $s.registry.repositories_cursor
+        );
+        $visit!(
+            View::RegistryTags,
+            $s.registry.tags_filter_active,
+            $s.registry.tags_filter,
+            Filter,
+            cursor $s.registry.tags_cursor
+        );
+        $visit!(
+            View::LogicApps,
+            $s.logic_apps.workflows_filter_active,
+            $s.logic_apps.workflows_filter,
+            Filter,
+            cursor $s.logic_apps.workflows_cursor
+        );
+        $visit!(
+            View::CosmosAccounts,
+            $s.cosmos.accounts_filter_active,
+            $s.cosmos.accounts_filter,
+            Filter,
+            cursor $s.cosmos.accounts_cursor
+        );
+        $visit!(
+            View::CosmosDatabases,
+            $s.cosmos.databases_filter_active,
+            $s.cosmos.databases_filter,
+            Filter,
+            cursor $s.cosmos.databases_cursor
+        );
+        $visit!(
+            View::CosmosContainers,
+            $s.cosmos.containers_filter_active,
+            $s.cosmos.containers_filter,
+            Filter,
+            cursor $s.cosmos.containers_cursor
+        );
+        $visit!(
+            View::CosmosItem,
+            $s.cosmos.items_filter_active,
+            $s.cosmos.items_filter,
+            Filter,
+            scroll $s.cosmos.items_scroll
+        );
+        $visit!(
+            View::SqlResources,
+            $s.sql.filter_active,
+            $s.sql.filter,
+            Filter,
+            cursor $s.sql.cursor
+        );
+        $visit!(
+            View::SqlAuditPrincipals,
+            $s.sql.audit.principals_filter_active,
+            $s.sql.audit.principals_filter,
+            Filter,
+            cursor $s.sql.audit.cursor
+        );
+        $visit!(
+            View::KeyVaults,
+            $s.key_vault.vaults_filter_active,
+            $s.key_vault.vaults_filter,
+            Filter,
+            cursor $s.key_vault.vaults_cursor
+        );
+        $visit!(
+            View::KeyVaultItems,
+            $s.key_vault.items_filter_active,
+            $s.key_vault.items_filter,
+            Filter,
+            cursor $s.key_vault.items_cursor
+        );
+        $visit!(
+            View::AppRegistrations,
+            $s.app_reg.apps_filter_active,
+            $s.app_reg.apps_filter,
+            Filter,
+            cursor $s.app_reg.apps_cursor
+        );
+        $visit!(
+            View::ServiceBusNamespaces,
+            $s.service_bus.namespaces_filter_active,
+            $s.service_bus.namespaces_filter,
+            Filter,
+            cursor $s.service_bus.namespaces_cursor
+        );
+        $visit!(
+            View::ServiceBusEntities,
+            $s.service_bus.entities_filter_active,
+            $s.service_bus.entities_filter,
+            Filter,
+            cursor $s.service_bus.entities_cursor
+        );
+        $visit!(
+            View::ServiceBusSubscriptions,
+            $s.service_bus.subscriptions_filter_active,
+            $s.service_bus.subscriptions_filter,
+            Filter,
+            cursor $s.service_bus.subscriptions_cursor
+        );
+        $visit!(
+            View::Subscriptions,
+            $s.subscription_filter_active,
+            $s.subscription_filter,
+            Filter,
+            cursor $s.subscription_cursor
+        );
+        $visit!(
+            View::ApimApis,
+            $s.apim.apis_filter_active,
+            $s.apim.apis_filter,
+            Filter,
+            cursor $s.apim.apis_cursor
+        );
+        $visit!(
+            View::ApimOperations,
+            $s.apim.operations_filter_active,
+            $s.apim.operations_filter,
+            Filter,
+            cursor $s.apim.operations_cursor
+        );
+    };
+}
+
 impl AppState {
+    /// Which kind of text box has keyboard focus right now, if any. While one
+    /// does, printable keys are text — never keybindings or chord starters.
+    pub fn focus_kind(&self) -> Option<InputKind> {
+        if self.active_pager().is_some_and(|p| p.search_active()) {
+            return Some(InputKind::Filter);
+        }
+        macro_rules! visit {
+            ($view:pat, $active:expr, $input:expr, $kind:ident, $($reset:tt)+) => {
+                if matches!(self.view, $view) && $active {
+                    return Some(InputKind::$kind);
+                }
+            };
+        }
+        text_inputs!(self, visit);
+        None
+    }
+
+    /// The focused text box itself, for routing a keystroke or paste into it.
+    /// Agrees with [`Self::focus_kind`] by construction: both expand the same
+    /// [`text_inputs!`] table.
+    pub fn focused_input(&mut self) -> Option<FocusedInput<'_>> {
+        if self.active_pager().is_some_and(|p| p.search_active()) {
+            return self.active_pager_mut().map(|p| FocusedInput {
+                input: p.search_input_mut(),
+                kind: InputKind::Filter,
+                cursor: None,
+                scroll: None,
+            });
+        }
+        macro_rules! reset {
+            (cursor $c:expr) => {
+                (Some(&mut $c), None)
+            };
+            (scroll $c:expr) => {
+                (None, Some(&mut $c))
+            };
+            (none) => {
+                (None, None)
+            };
+        }
+        macro_rules! visit {
+            ($view:pat, $active:expr, $input:expr, $kind:ident, $($reset:tt)+) => {
+                if matches!(self.view, $view) && $active {
+                    let (cursor, scroll) = reset!($($reset)+);
+                    return Some(FocusedInput {
+                        input: &mut $input,
+                        kind: InputKind::$kind,
+                        cursor,
+                        scroll,
+                    });
+                }
+            };
+        }
+        text_inputs!(self, visit);
+        None
+    }
+
+    /// The shared text pager behind the view on screen, if it is a text view.
+    ///
+    /// This is the single registration point: a view listed here gets cursor
+    /// movement, `/` search with `n`/`N`, `V` selection, selection yank and
+    /// layered `Esc` from the event loop — its own `handle` never sees those
+    /// keys. Keep [`Self::active_pager_mut`] in step.
+    pub fn active_pager(&self) -> Option<&crate::ui::pager::Pager> {
+        match self.view {
+            View::LogDetail => Some(&self.logs.detail_pager),
+            View::ApimPolicy => Some(&self.apim.policy_pager),
+            View::StorageBlobDetail => Some(&self.storage.blob_preview_pager),
+            View::StorageQueueMessages => Some(&self.storage.messages_pager),
+            View::LogicAppContent => Some(&self.logic_apps.content_pager),
+            View::SqlAuditEventDetail => Some(&self.sql.audit.detail_pager),
+            _ => None,
+        }
+    }
+
+    pub fn active_pager_mut(&mut self) -> Option<&mut crate::ui::pager::Pager> {
+        match self.view {
+            View::LogDetail => Some(&mut self.logs.detail_pager),
+            View::ApimPolicy => Some(&mut self.apim.policy_pager),
+            View::StorageBlobDetail => Some(&mut self.storage.blob_preview_pager),
+            View::StorageQueueMessages => Some(&mut self.storage.messages_pager),
+            View::LogicAppContent => Some(&mut self.logic_apps.content_pager),
+            View::SqlAuditEventDetail => Some(&mut self.sql.audit.detail_pager),
+            _ => None,
+        }
+    }
+
     pub fn new(config: Config) -> Self {
         let range = config.default_window;
         // Land straight on the root list of whichever category the user was
@@ -3175,6 +3507,7 @@ impl AppState {
             env_var_edit: None,
             detail_view: DetailView::default(),
             scroll_max: Cell::new(0),
+            rows: Default::default(),
             metrics: MetricsCache {
                 range,
                 ..Default::default()

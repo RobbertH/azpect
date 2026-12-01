@@ -8,7 +8,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::logic_app_runs::{duration_label, format_time, status_style};
@@ -115,11 +115,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .row_highlight_style(theme.selection())
                 .highlight_symbol("▍ ")
                 .column_spacing(2);
-            let mut ts =
-                TableState::default().with_offset(state.logic_apps.trigger_history_view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, inner, &mut ts);
-            state.logic_apps.trigger_history_view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                inner,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: rows.len(),
+                    view_top: &state.logic_apps.trigger_history_view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 
@@ -227,7 +234,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                     outputs: h.outputs,
                     origin: View::LogicAppTriggerHistory,
                 });
-                state.logic_apps.content_scroll = 0;
+                state.logic_apps.content_pager.reset();
                 state.view = View::LogicAppContent;
             }
             true
@@ -322,6 +329,6 @@ mod tests {
         let src = state.logic_apps.selected_content.as_ref().expect("pinned");
         assert_eq!(src.origin, View::LogicAppTriggerHistory);
         assert!(src.key.starts_with(&wf_id));
-        assert_eq!(state.logic_apps.content_scroll, 0);
+        assert_eq!(state.logic_apps.content_pager.cursor(), 0);
     }
 }

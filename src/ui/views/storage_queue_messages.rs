@@ -23,12 +23,9 @@ use crate::ui::events::Action;
 use crate::ui::state::{AppState, StorageCache};
 use crate::ui::theme::Theme;
 
-const FOOTER_HINT: &str = "j/k scroll  g/G top/bottom  Esc back  r refresh  y yank  ? help";
-const HALF_PAGE: u16 = 10;
+const FOOTER_EXTRA: &str = "  Esc back  r refresh  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    // No scrollable content until `render_messages` measures some.
-    state.scroll_max.set(0);
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
     let (Some(acc), Some(queue)) = (
@@ -146,17 +143,10 @@ fn render_messages(
             )
         })
         .collect();
-    // Slice to the visible window rather than handing ratatui a large
-    // `.scroll()` offset — same reasoning as the Cosmos item view.
-    let view_h = area.height.max(1) as usize;
-    let max_scroll = all.len().saturating_sub(view_h);
     state
-        .scroll_max
-        .set(max_scroll.min(u16::MAX as usize) as u16);
-    let start = (state.storage.messages_scroll as usize).min(max_scroll);
-    let end = (start + view_h).min(all.len());
-    let p = Paragraph::new(all[start..end].to_vec()).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+        .storage
+        .messages_pager
+        .render(frame, area, &all, theme);
 }
 
 /// How a run of text is coloured; resolved against the theme at render time
@@ -254,26 +244,16 @@ fn format_expiry(dt: Option<&DateTime<Utc>>) -> String {
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
     let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
+        format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
         Style::default().fg(theme.muted),
     )));
     frame.render_widget(p, area);
 }
 
+/// Movement, search, selection and yank all live in the shared pager (see
+/// `AppState::active_pager`); the view has no keys of its own.
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    // Clamp to the render-published ceiling, as in the Cosmos item view.
-    let max_scroll = state.scroll_max.get();
-    let scroll = &mut state.storage.messages_scroll;
-    match action {
-        Action::MoveDown => *scroll = scroll.saturating_add(1).min(max_scroll),
-        Action::MoveUp => *scroll = (*scroll).min(max_scroll).saturating_sub(1),
-        Action::HalfPageDown => *scroll = scroll.saturating_add(HALF_PAGE).min(max_scroll),
-        Action::HalfPageUp => *scroll = (*scroll).min(max_scroll).saturating_sub(HALF_PAGE),
-        Action::GotoTop => *scroll = 0,
-        Action::GotoBottom => *scroll = max_scroll,
-        _ => return false,
-    }
-    true
+    false
 }
 
 /// `y` payload: the peeked messages exactly as displayed (headers + decoded,
@@ -422,15 +402,24 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_clamps_to_published_max() {
+    fn pager_drives_movement_and_selection() {
+        let theme = Theme::catppuccin_mocha();
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
         let mut state = fixture(Some(vec![message("m-1", 0, "x")]), None);
-        state.scroll_max.set(4);
-        assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.storage.messages_scroll, 4);
-        assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.storage.messages_scroll, 4);
-        assert!(handle(Action::HalfPageUp, &mut state));
-        assert_eq!(state.storage.messages_scroll, 0);
-        assert!(!handle(Action::Refresh, &mut state));
+        term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
+        // The view has no keys of its own; the registered pager owns them.
+        assert!(!handle(Action::MoveDown, &mut state));
+        let pager = state.active_pager_mut().expect("messages view has a pager");
+        assert!(pager.handle(Action::GotoBottom).consumed);
+        assert_eq!(pager.cursor(), 1, "header line + one body line");
+        assert!(pager.handle(Action::MoveDown).consumed);
+        assert_eq!(pager.cursor(), 1, "clamped");
+        assert!(pager.handle(Action::ToggleVisualLine).consumed);
+        assert!(pager.handle(Action::HalfPageUp).consumed);
+        let selection = pager.selection_text().unwrap();
+        assert!(
+            selection.starts_with("#1") && selection.ends_with("\nx"),
+            "got: {selection}"
+        );
     }
 }

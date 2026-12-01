@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::azure::key_vault::{ItemKind, KeyVaultItem};
@@ -188,10 +188,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
-            let mut ts = TableState::default().with_offset(state.key_vault.items_view_top.get());
-            ts.select(Some(cursor));
-            frame.render_stateful_widget(table, body_area, &mut ts);
-            state.key_vault.items_view_top.set(ts.offset());
+            crate::ui::rows::render_table(
+                frame,
+                body_area,
+                table,
+                crate::ui::rows::Rows {
+                    cursor,
+                    len: filtered.len(),
+                    view_top: &state.key_vault.items_view_top,
+                },
+                state,
+                theme,
+            );
         }
     }
 

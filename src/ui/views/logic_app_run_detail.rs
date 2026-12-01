@@ -8,7 +8,7 @@
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use super::logic_app_runs::{duration_label, format_time, status_style};
@@ -149,10 +149,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .row_highlight_style(theme.selection())
             .highlight_symbol("▍ ")
             .column_spacing(2);
-        let mut ts = TableState::default().with_offset(state.logic_apps.actions_view_top.get());
-        ts.select(Some(cursor));
-        frame.render_stateful_widget(table, inner, &mut ts);
-        state.logic_apps.actions_view_top.set(ts.offset());
+        crate::ui::rows::render_table(
+            frame,
+            inner,
+            table,
+            crate::ui::rows::Rows {
+                cursor,
+                len: rows.len(),
+                view_top: &state.logic_apps.actions_view_top,
+            },
+            state,
+            theme,
+        );
     }
 
     render_footer(frame, chunks[1], theme);
@@ -268,7 +276,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                     },
                 };
                 state.logic_apps.selected_content = Some(source);
-                state.logic_apps.content_scroll = 0;
+                state.logic_apps.content_pager.reset();
                 state.view = View::LogicAppContent;
             }
             true

@@ -183,6 +183,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 return;
             }
             let cursor = state.appgw.cursor.min(flat.len() - 1);
+            let (bar, inner) = crate::ui::rows::split_bar(state, inner);
             let visible = inner.height as usize;
             let scroll = edge_scroll(&state.appgw.view_top, cursor, flat.len(), visible);
 
@@ -191,9 +192,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .enumerate()
                 .skip(scroll)
                 .take(visible)
-                .map(|(i, row)| render_row(row, i == cursor, theme))
+                .map(|(i, row)| render_row(row, state.rows.selects(i, cursor), theme))
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
+            let texts = || {
+                flat.iter()
+                    .map(|row| {
+                        let line = render_row(row, false, theme);
+                        line.spans.iter().map(|s| s.content.as_ref()).collect()
+                    })
+                    .collect()
+            };
+            crate::ui::rows::finish_list(
+                frame,
+                (bar, inner),
+                crate::ui::state::View::AppGatewayBackends,
+                (cursor, flat.len()),
+                texts,
+                state,
+                theme,
+            );
         }
     }
 

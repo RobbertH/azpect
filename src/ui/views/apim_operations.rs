@@ -181,6 +181,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             let rows_area = parts[1];
 
             let cursor = state.apim.operations_cursor.min(filtered.len() - 1);
+            state.rows.track(
+                crate::ui::state::View::ApimOperations,
+                cursor,
+                filtered.len(),
+            );
             let visible = rows_area.height as usize;
             let scroll = edge_scroll(
                 &state.apim.operations_view_top,
@@ -204,7 +209,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .skip(scroll)
                 .take(visible)
                 .map(|(i, op)| {
-                    let selected = i == cursor;
+                    let selected = state.rows.selects(i, cursor);
                     let method = format!("{:<w$}", op.method, w = METHOD_COL_WIDTH);
                     let url = format!(
                         "{:<w$}",
@@ -404,7 +409,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 .map(|op| op.id.clone());
             if let Some(op_id) = op_id {
                 state.apim.selected_operation_id = Some(op_id);
-                state.apim.policy_scroll = 0;
+                state.apim.policy_pager.reset();
                 state.view = View::ApimPolicy;
             }
             true
