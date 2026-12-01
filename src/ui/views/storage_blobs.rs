@@ -27,15 +27,14 @@
 //! and clears. Matching is client-side over the rows of the current folder
 //! that have been loaded so far.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
+use crate::azure::storage::human_bytes;
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, BlobRow, BlobSortColumn, StorageCache, View};
 use crate::ui::theme::Theme;
@@ -133,33 +132,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
 
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(key) = key else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no container selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no container selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.storage.blobs_error.get(&key) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -218,18 +201,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
     match listing {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading blobs …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading blobs …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load blobs.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load blobs.", theme);
         }
         Some(p) if p.prefixes.is_empty() && p.blobs.is_empty() => {
             let msg = if prefix.is_empty() {
@@ -237,11 +212,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             } else {
                 "Folder is empty."
             };
-            let p = Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, msg, theme);
         }
         Some(p) if rows.is_empty() => {
             // Loaded rows are non-empty but the active filter matched
@@ -253,11 +224,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             } else {
                 "no blobs match the current filter."
             };
-            let p = Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, msg, theme);
         }
         Some(_) => {
             let widths = [
@@ -357,32 +324,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 fn format_last_modified(dt: Option<&DateTime<Utc>>) -> String {
     match dt {
         Some(t) => t.format("%Y-%m-%d %H:%M").to_string(),
         None => "—".to_string(),
-    }
-}
-
-fn human_bytes(n: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    if n >= GB {
-        format!("{:.1} GB", n as f64 / GB as f64)
-    } else if n >= MB {
-        format!("{:.1} MB", n as f64 / MB as f64)
-    } else if n >= KB {
-        format!("{:.1} KB", n as f64 / KB as f64)
-    } else {
-        format!("{n} B")
     }
 }
 
@@ -403,15 +351,6 @@ fn truncate_middle(s: &str, max: usize) -> String {
     let mut out: String = chars[..head].iter().collect();
     out.push('…');
     out.extend(&chars[chars.len() - tail..]);
-    out
-}
-
-fn truncate_line(s: &str, max: usize) -> String {
-    let one_line = s.lines().next().unwrap_or("");
-    let mut out: String = one_line.chars().take(max).collect();
-    if one_line.chars().count() > max {
-        out.push('…');
-    }
     out
 }
 
@@ -439,42 +378,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .current_blob_listing(&acc_name, &container)
         .is_some_and(|p| p.next_marker.is_some());
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); with no filter it climbs out of
-    // the current folder; only at the container root does it fall through
-    // to breadcrumb navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.storage.blobs_filter_active || !state.storage.blobs_filter.value().is_empty())
-    {
-        state.storage.blobs_filter_active = false;
-        state.storage.blobs_filter.reset();
-        state.storage.blobs_cursor = 0;
-        return true;
-    }
-
-    // While the filter input has focus, swallow most actions but let the
-    // dispatcher's filter-forwarding gate push raw chars into the buffer.
-    // Enter commits (deactivates, keeps the value). Down hands focus back to
-    // the filtered list.
-    if state.storage.blobs_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.storage.blobs_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.storage.blobs_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.storage.blobs_filter,
+        &mut state.storage.blobs_filter_active,
+        &mut state.storage.blobs_cursor,
+    ) {
+        return consumed;
     }
 
     // Downward moves near the end of a listing the server has more of ask

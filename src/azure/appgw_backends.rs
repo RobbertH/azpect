@@ -15,8 +15,6 @@
 //! be polled) and the user explicitly asked for "what is it hooked up to", not
 //! health — so v1 skips it.
 
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Context};
 
 use crate::azure::auth::AzureAuth;
@@ -65,6 +63,9 @@ pub async fn list_backend_pools(
     auth: &AzureAuth,
     appgw_resource_id: &str,
 ) -> anyhow::Result<Vec<BackendPool>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::appgw_backends(appgw_resource_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     let resp = client
         .get(appgw_resource_id, &[("api-version", API_VERSION)])

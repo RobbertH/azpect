@@ -22,14 +22,12 @@
 //!   identified only by its `AuthenticationType` (and IP). Account-key and
 //!   anonymous rows are the audit outliers worth flagging.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::azure::auth::{AzureAuth, SCOPE_LOGS};
-use crate::azure::client::LogsClient;
+use crate::azure::client::{escape_kql, LogsClient};
 use crate::azure::key_vault_logs::{AccessWindow, SelfIdentity};
 use crate::azure::storage::StorageAccount;
 
@@ -86,14 +84,19 @@ pub struct AccessEvent {
     pub ok: bool,
 }
 
-/// One fetched page of access events plus the query metadata the header shows.
-#[derive(Debug, Default)]
-pub struct AccessPage {
-    pub events: Vec<AccessEvent>,
-    /// The page came back full — older rows in the window were cut off.
-    pub truncated: bool,
-    /// The identity the query excluded (when "exclude me" was on).
-    pub hidden: Option<SelfIdentity>,
+/// One fetched page of access events — see [`crate::azure::key_vault_logs::AccessPage`].
+pub type AccessPage = crate::azure::key_vault_logs::AccessPage<AccessEvent>;
+
+impl crate::azure::key_vault_logs::AccessRow for AccessEvent {
+    fn ts(&self) -> DateTime<Utc> {
+        self.ts
+    }
+    fn operation(&self) -> &str {
+        &self.operation
+    }
+    fn directory_id(&self) -> Option<String> {
+        crate::azure::sql_audit::graph_candidate(&self.identity)
+    }
 }
 
 pub async fn fetch(
@@ -104,6 +107,13 @@ pub async fn fetch(
     exclude_self: bool,
     before: Option<DateTime<Utc>>,
 ) -> anyhow::Result<AccessPage> {
+    if auth.is_demo() {
+        let mut page = crate::azure::demo::storage_access(window, container, exclude_self);
+        if let Some(before) = before {
+            page.events.retain(|e| e.ts < before);
+        }
+        return Ok(page);
+    }
     // Resolve "me" from the same token the query will use — no extra call.
     let hidden = if exclude_self {
         let identity = SelfIdentity::from_token(&auth.token(SCOPE_LOGS).await?);
@@ -132,11 +142,6 @@ pub async fn fetch(
         truncated,
         hidden,
     })
-}
-
-/// Escape a value for interpolation inside a double-quoted KQL string literal.
-fn escape_kql(value: &str) -> String {
-    value.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
 /// Build the blob-logs query. `StorageBlobLogs` is a resource-specific table

@@ -9,8 +9,6 @@
 //! real consumer is unaffected. Peek only sees visible messages, which is why
 //! the empty state explains a non-zero approximate count.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Datelike, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -19,7 +17,6 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::azure::storage::QueueMessage;
-use crate::ui::events::Action;
 use crate::ui::state::{AppState, StorageCache};
 use crate::ui::theme::Theme;
 
@@ -38,11 +35,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(Span::styled(" messages ", Style::default().fg(theme.fg)));
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no queue selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no queue selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -86,11 +79,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             } else {
                 "press r to peek messages."
             };
-            let p = Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, msg, theme);
         }
         Some(m) if m.is_empty() => {
             let msg = match approx {
@@ -146,7 +135,7 @@ fn render_messages(
     state
         .storage
         .messages_pager
-        .render(frame, area, &all, theme);
+        .render(frame, area, &all, state.config.line_numbers, theme);
 }
 
 /// How a run of text is coloured; resolved against the theme at render time
@@ -243,17 +232,12 @@ fn format_expiry(dt: Option<&DateTime<Utc>>) -> String {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
+    super::muted_line(
+        frame,
+        area,
         format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
-}
-
-/// Movement, search, selection and yank all live in the shared pager (see
-/// `AppState::active_pager`); the view has no keys of its own.
-pub fn handle(action: Action, state: &mut AppState) -> bool {
-    false
+        theme,
+    );
 }
 
 /// `y` payload: the peeked messages exactly as displayed (headers + decoded,
@@ -277,6 +261,7 @@ mod tests {
     use super::*;
     use crate::azure::storage::{QueueListing, StorageAccount, StorageQueue};
     use crate::config::Config;
+    use crate::ui::events::Action;
     use crate::ui::state::View;
     use chrono::TimeZone;
     use ratatui::backend::TestBackend;
@@ -407,8 +392,6 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
         let mut state = fixture(Some(vec![message("m-1", 0, "x")]), None);
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        // The view has no keys of its own; the registered pager owns them.
-        assert!(!handle(Action::MoveDown, &mut state));
         let pager = state.active_pager_mut().expect("messages view has a pager");
         assert!(pager.handle(Action::GotoBottom).consumed);
         assert_eq!(pager.cursor(), 1, "header line + one body line");

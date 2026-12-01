@@ -1,8 +1,6 @@
 //! Color theme. Lane 3 picks the actual ratatui `Style`s. The named themes here
 //! are the same set flowrs ships: catppuccin variants plus straight dark/light.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Clone, Copy)]

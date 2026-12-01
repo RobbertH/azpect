@@ -10,13 +10,11 @@
 //! [`MAX_PAGES`] pages with a `tracing::warn` when the cap is hit — same
 //! treatment as `service_bus.rs`.
 
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::azure::auth::AzureAuth;
-use crate::azure::client::{ArmClient, ARM_BASE};
+use crate::azure::client::ArmClient;
 
 const API_VERSION: &str = "2024-05-01";
 
@@ -56,9 +54,18 @@ pub struct Operation {
 /// `GET {service_id}/apis?api-version=…`, following `nextLink` until
 /// exhausted. Sorts by display name so the list view is deterministic.
 pub async fn list_apis(auth: &AzureAuth, service_id: &str) -> anyhow::Result<Vec<Api>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::apim_apis(service_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{service_id}/apis");
-    let pages = get_all_pages(&client, &path)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[("api-version", API_VERSION)],
+            MAX_PAGES,
+            &format!("apim list {path}"),
+        )
         .await
         .with_context(|| format!("list APIs on {service_id}"))?;
     let mut apis = Vec::new();
@@ -73,9 +80,18 @@ pub async fn list_apis(auth: &AzureAuth, service_id: &str) -> anyhow::Result<Vec
 /// exhausted. Sorted by (path, method) so the route list reads in a stable
 /// order regardless of upstream page boundaries.
 pub async fn list_operations(auth: &AzureAuth, api_id: &str) -> anyhow::Result<Vec<Operation>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::apim_operations(api_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{api_id}/operations");
-    let pages = get_all_pages(&client, &path)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[("api-version", API_VERSION)],
+            MAX_PAGES,
+            &format!("apim list {path}"),
+        )
         .await
         .with_context(|| format!("list operations on {api_id}"))?;
     let mut ops = Vec::new();
@@ -90,60 +106,15 @@ pub async fn list_operations(auth: &AzureAuth, api_id: &str) -> anyhow::Result<V
     Ok(ops)
 }
 
-/// GET `first_path` and every `nextLink` page after it, returning the raw page
-/// envelopes. Warn-and-stop at [`MAX_PAGES`]. Same shape as the helper in
-/// `service_bus.rs` (duplicated by design — the azure modules stay
-/// self-contained).
-async fn get_all_pages(
-    client: &ArmClient,
-    first_path: &str,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let mut pages = Vec::new();
-    let mut resp = client
-        .get(first_path, &[("api-version", API_VERSION)])
-        .await?;
-    loop {
-        let next = next_link_path(&resp);
-        pages.push(resp);
-        if pages.len() >= MAX_PAGES && next.is_some() {
-            tracing::warn!(
-                "apim list {first_path}: stopping after {MAX_PAGES} pages; \
-                 more rows exist beyond the cap"
-            );
-            break;
-        }
-        match next {
-            // nextLink embeds the api-version and skip token in its query
-            // string, so no extra query params on follow-up requests.
-            Some(path) => resp = client.get(&path, &[]).await?,
-            None => break,
-        }
-    }
-    Ok(pages)
-}
-
-/// Extract a page's `nextLink` as an [`ArmClient`]-relative path. A link not
-/// rooted at ARM (never seen in practice) is not followed.
-fn next_link_path(resp: &serde_json::Value) -> Option<String> {
-    let link = resp
-        .get("nextLink")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-    match link.strip_prefix(ARM_BASE) {
-        Some(path) => Some(path.to_string()),
-        None => {
-            tracing::warn!("ignoring nextLink not rooted at {ARM_BASE}: {link}");
-            None
-        }
-    }
-}
-
 /// Fetched policy text for one operation, or `None` if APIM reports no policy
 /// is set (404 on the `policies/policy` child). Anything else is a hard error.
 pub async fn fetch_operation_policy(
     auth: &AzureAuth,
     operation_id: &str,
 ) -> anyhow::Result<Option<String>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::apim_operation_policy(operation_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{operation_id}/policies/policy");
     // `rawxml` is the human-readable form; the default (`xml`) escapes
@@ -339,22 +310,5 @@ mod tests {
         let payload = json!({ "items": [] });
         assert!(parse_apis(&payload).is_err());
         assert!(parse_operations(&payload).is_err());
-    }
-
-    #[test]
-    fn next_link_path_strips_arm_base_and_rejects_foreign_hosts() {
-        let resp = json!({
-            "value": [],
-            "nextLink": "https://management.azure.com/svc/apis?api-version=2024-05-01&$skip=100"
-        });
-        assert_eq!(
-            next_link_path(&resp).as_deref(),
-            Some("/svc/apis?api-version=2024-05-01&$skip=100")
-        );
-        assert_eq!(next_link_path(&json!({ "value": [] })), None);
-        assert_eq!(
-            next_link_path(&json!({ "nextLink": "https://evil.example.com/x" })),
-            None
-        );
     }
 }

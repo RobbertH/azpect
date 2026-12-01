@@ -10,8 +10,6 @@
 //! Non-empty `-poison` queues (where Azure Functions parks messages that keep
 //! failing) are flagged in the critical colour.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -26,7 +24,6 @@ use crate::ui::views::detail::format_count;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter peek messages  / filter  Esc back  r refresh  y yank name  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -73,31 +70,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(account) = state.storage.selected_account.as_ref() else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no storage account selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no storage account selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.storage.queues_error.get(&account.id) {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -105,32 +88,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.storage.queues_pending.contains(&account.id);
     match listing {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading queues …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading queues …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load queues.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load queues.", theme);
         }
         Some(l) if l.queues.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no queues on this account.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "no queues on this account.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no queues match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(l) => {
             // Counts failed: say why above the table (2 rows so the role hint
@@ -235,11 +207,7 @@ fn row_colors(q: &StorageQueue, theme: &Theme) -> (ratatui::style::Color, ratatu
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -256,70 +224,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // past the end of what's rendered.
     let len = state.storage.filtered_queues(&account_id).len();
 
-    // Filter input focused: same contract as the containers view — Esc
-    // cancels and clears, Enter commits, Down hands focus back to the list.
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.storage.queues_filter_active || !state.storage.queues_filter.value().is_empty())
-    {
-        state.storage.queues_filter_active = false;
-        state.storage.queues_filter.reset();
-        state.storage.queues_cursor = 0;
-        return true;
-    }
-
-    if state.storage.queues_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.storage.queues_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.storage.queues_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.storage.queues_filter,
+        &mut state.storage.queues_filter_active,
+        &mut state.storage.queues_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.storage.queues_cursor = (state.storage.queues_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.storage.queues_cursor = state.storage.queues_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.storage.queues_cursor =
-                    (state.storage.queues_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.storage.queues_cursor = state.storage.queues_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.storage.queues_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.storage.queues_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.storage.queues_cursor, len) => true,
         Action::StartSearch => {
             state.storage.queues_filter.reset();
             state.storage.queues_cursor = 0;

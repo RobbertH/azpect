@@ -6,8 +6,6 @@
 //! accumulated request charge (`x-ms-request-charge`) and the container's
 //! document count are surfaced in the title bar.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -43,11 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(Span::styled(" items ", Style::default().fg(theme.fg)));
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no container selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no container selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -108,12 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let inner = if filter_active {
         let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, parts[0]);
+        super::filter_input_line(frame, parts[0], filter_value, theme);
         parts[1]
     } else {
         inner
@@ -133,25 +122,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.cosmos.items_pending.contains(&key);
     match preview {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading items …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading items …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load items.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load items.", theme);
         }
         Some(p) if p.items.is_empty() => {
-            let para = Paragraph::new(Line::from(Span::styled(
-                "container is empty.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(para, inner);
+            super::muted_line(frame, inner, "container is empty.", theme);
         }
         Some(p) if filtered.is_empty() => {
             let msg = if loading_more {
@@ -161,11 +138,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             } else {
                 "no items match the filter."
             };
-            let para = Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(para, inner);
+            super::muted_line(frame, inner, msg, theme);
         }
         Some(_) => render_items(frame, inner, &filtered, state, theme),
     }
@@ -246,11 +219,7 @@ fn truncate_line(s: &str, max: usize) -> String {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -260,34 +229,16 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // invisibly for thousands of presses before the window moved.
     let max_scroll = state.scroll_max.get();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.cosmos.items_filter_active || !state.cosmos.items_filter.value().is_empty())
-    {
-        state.cosmos.items_filter_active = false;
-        state.cosmos.items_filter.reset();
-        state.cosmos.items_scroll = 0;
-        return true;
-    }
-
-    if state.cosmos.items_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.cosmos.items_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.cosmos.items_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    // This view scrolls (a `u16` offset) rather than moving a cursor.
+    let mut scroll = usize::from(state.cosmos.items_scroll);
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.cosmos.items_filter,
+        &mut state.cosmos.items_filter_active,
+        &mut scroll,
+    ) {
+        state.cosmos.items_scroll = scroll as u16;
+        return consumed;
     }
 
     // Scrolling down near the end of the loaded rows asks for the next page

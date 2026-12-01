@@ -3,8 +3,6 @@
 //! already formats JSON), in one pane driven by the shared
 //! [`crate::ui::pager::Pager`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -12,7 +10,6 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::azure::logic_apps::ActionContent;
-use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
@@ -28,11 +25,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(" content ");
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no action selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no action selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -61,18 +54,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.logic_apps.content_pending.contains(&source.key);
     match state.logic_apps.content.get(&source.key) {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "downloading content …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "downloading content …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to download content.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to download content.", theme);
         }
         Some(content) => render_content(frame, inner, content, state, theme),
     }
@@ -104,7 +89,7 @@ fn render_content(
     state
         .logic_apps
         .content_pager
-        .render(frame, area, &lines, theme);
+        .render(frame, area, &lines, state.config.line_numbers, theme);
 }
 
 /// The pane text: an `inputs` section and an `outputs` section, each either
@@ -120,11 +105,12 @@ fn format_content_text(content: &ActionContent) -> String {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
+    super::muted_line(
+        frame,
+        area,
         format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+        theme,
+    );
 }
 
 /// Full pane text for `y`, prefixed with the source title.
@@ -138,16 +124,11 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     ))
 }
 
-/// Movement, search, selection and yank all live in the shared pager (see
-/// `AppState::active_pager`); the view has no keys of its own.
-pub fn handle(action: Action, state: &mut AppState) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::ui::events::Action;
     use crate::ui::state::{LogicContentSource, View};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;

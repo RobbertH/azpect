@@ -23,14 +23,13 @@
 //! `workflowapp` kind and a completely different history API — out of scope
 //! for v1; this module only surfaces consumption workflows.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 
 use crate::azure::auth::AzureAuth;
-use crate::azure::client::{ArmClient, ARM_BASE};
+use crate::azure::client::{percent_encode, truncate_error_body, ArmClient};
 use crate::azure::cosmos::{build_http, send_with_retry};
+use crate::azure::storage::human_bytes;
 
 /// A consumption Logic App workflow, from Resource Graph.
 #[derive(Clone, Debug)]
@@ -163,6 +162,9 @@ pub async fn list_workflows(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<LogicApp>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::logic_apps(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
     let body = if subscription_ids.is_empty() {
         serde_json::json!({ "query": LOGIC_APPS_KQL, "options": { "$top": 1000 } })
@@ -195,9 +197,21 @@ pub async fn list_workflows(
 /// Run history for one workflow, newest first (the service's native order),
 /// capped at [`MAX_PAGES`] × [`PAGE_TOP`] rows.
 pub async fn list_runs(auth: &AzureAuth, workflow: &LogicApp) -> anyhow::Result<Vec<WorkflowRun>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::logic_app_runs(workflow));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{}/runs", workflow.id);
-    let pages = get_all_pages(&client, &path, "run history", &workflow.name)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[
+                ("api-version", LOGIC_API_VERSION),
+                ("$top", &PAGE_TOP.to_string()),
+            ],
+            MAX_PAGES,
+            &format!("logic app run history for {}", workflow.name),
+        )
         .await
         .map_err(|e| classify_history_error(&workflow.name, e))?;
     Ok(pages
@@ -214,6 +228,9 @@ pub async fn list_trigger_history(
     auth: &AzureAuth,
     workflow: &LogicApp,
 ) -> anyhow::Result<Vec<TriggerHistory>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::logic_app_trigger_history(workflow));
+    }
     let client = ArmClient::new(auth.clone())?;
     let triggers_path = format!("{}/triggers", workflow.id);
     let resp = client
@@ -235,7 +252,7 @@ pub async fn list_trigger_history(
         let path = format!(
             "{}/triggers/{}/histories",
             workflow.id,
-            encode_path_segment(trigger)
+            percent_encode(trigger)
         );
         let resp = client
             .get(
@@ -264,13 +281,21 @@ pub async fn list_run_actions(
     workflow: &LogicApp,
     run_name: &str,
 ) -> anyhow::Result<Vec<RunAction>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::logic_app_actions(run_name));
+    }
     let client = ArmClient::new(auth.clone())?;
-    let path = format!(
-        "{}/runs/{}/actions",
-        workflow.id,
-        encode_path_segment(run_name)
-    );
-    let pages = get_all_pages(&client, &path, "run actions", &workflow.name)
+    let path = format!("{}/runs/{}/actions", workflow.id, percent_encode(run_name));
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[
+                ("api-version", LOGIC_API_VERSION),
+                ("$top", &PAGE_TOP.to_string()),
+            ],
+            MAX_PAGES,
+            &format!("logic app run actions for {}", workflow.name),
+        )
         .await
         .map_err(|e| classify_history_error(&workflow.name, e))?;
     let mut actions: Vec<RunAction> = pages
@@ -355,60 +380,6 @@ async fn fetch_link(http: &reqwest::Client, link: &ContentLink) -> anyhow::Resul
 // HTTP plumbing
 // ---------------------------------------------------------------------------
 
-/// GET `first_path` and every `nextLink` page after it (same shape as
-/// `service_bus.rs`), warn-and-stop at [`MAX_PAGES`].
-async fn get_all_pages(
-    client: &ArmClient,
-    first_path: &str,
-    what: &str,
-    workflow_name: &str,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let mut pages = Vec::new();
-    let mut resp = client
-        .get(
-            first_path,
-            &[
-                ("api-version", LOGIC_API_VERSION),
-                ("$top", &PAGE_TOP.to_string()),
-            ],
-        )
-        .await?;
-    loop {
-        let next = next_link_path(&resp);
-        pages.push(resp);
-        if pages.len() >= MAX_PAGES && next.is_some() {
-            tracing::warn!(
-                "logic app {what} for {workflow_name}: stopping after {MAX_PAGES} pages; \
-                 older rows exist beyond the cap"
-            );
-            break;
-        }
-        match next {
-            // nextLink embeds api-version and the skip token in its query
-            // string, so no extra query params on follow-up requests.
-            Some(path) => resp = client.get(&path, &[]).await?,
-            None => break,
-        }
-    }
-    Ok(pages)
-}
-
-/// Extract a page's `nextLink` as an [`ArmClient`]-relative path. A link on a
-/// foreign host is not followed (ARM never does this in practice).
-fn next_link_path(resp: &serde_json::Value) -> Option<String> {
-    let link = resp
-        .get("nextLink")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-    match link.strip_prefix(ARM_BASE) {
-        Some(path) => Some(path.to_string()),
-        None => {
-            tracing::warn!("ignoring nextLink not rooted at {ARM_BASE}");
-            None
-        }
-    }
-}
-
 fn page_values(page: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
     page.get("value")
         .and_then(|v| v.as_array())
@@ -455,50 +426,6 @@ fn classify_content_error(status: u16, body: &str, uri: &str) -> anyhow::Error {
 /// host/path for error messages.
 fn redact_sas(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
-}
-
-fn truncate_error_body(s: &str) -> String {
-    const LIMIT: usize = 1024;
-    if s.len() <= LIMIT {
-        s.to_string()
-    } else {
-        let mut end = LIMIT;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
-}
-
-/// Percent-encode one URL path segment (`/` NOT preserved — these are single
-/// segments). Trigger and action names come from user-authored workflow
-/// definitions, so odd characters are possible.
-fn encode_path_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-fn human_bytes(n: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
-    let mut val = n as f64;
-    let mut unit = 0;
-    while val >= 1024.0 && unit < UNITS.len() - 1 {
-        val /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} {}", UNITS[0])
-    } else {
-        format!("{val:.1} {}", UNITS[unit])
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -757,7 +684,7 @@ mod tests {
 
     #[test]
     fn encode_path_segment_escapes_reserved_chars() {
-        assert_eq!(encode_path_segment("Parse_JSON"), "Parse_JSON");
-        assert_eq!(encode_path_segment("a b/c"), "a%20b%2Fc");
+        assert_eq!(percent_encode("Parse_JSON"), "Parse_JSON");
+        assert_eq!(percent_encode("a b/c"), "a%20b%2Fc");
     }
 }

@@ -15,12 +15,10 @@
 //! buffer and refetches (guarded by `sign_ins_generation`). The kind filter
 //! narrows the cached page.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use crate::azure::app_registration_logs::{SignInEvent, SignInKind};
@@ -28,8 +26,6 @@ use crate::azure::key_vault_logs::AccessWindow;
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
-
-const HALF_PAGE: usize = 10;
 
 /// Window rungs for this view: the shared `0`/`1`/`7` plus the `3` → 30d rung
 /// (the retention ceiling on P1+ tenants).
@@ -133,30 +129,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     }
 
     if let Some(err) = state.app_reg.sign_ins_error.as_ref() {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], state, theme);
         return;
     }
 
     match state.app_reg.sign_ins.as_ref() {
         None if state.app_reg.sign_ins_pending => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading sign-in log…",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading sign-in log…", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load the sign-in log.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load the sign-in log.", theme);
         }
         Some(rows) if rows.is_empty() => {
             // Zero rows is a real answer here — nothing signed in with this
@@ -168,11 +151,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(p, body_area);
         }
         Some(_) if visible.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no rows match the current kind filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let caller_w = visible
@@ -381,35 +365,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
 
     let len = state.app_reg.visible_sign_ins().len();
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.app_reg.sign_ins_cursor = (state.app_reg.sign_ins_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.app_reg.sign_ins_cursor = state.app_reg.sign_ins_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.app_reg.sign_ins_cursor =
-                    (state.app_reg.sign_ins_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.app_reg.sign_ins_cursor = state.app_reg.sign_ins_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.app_reg.sign_ins_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            state.app_reg.sign_ins_cursor = len.saturating_sub(1);
-            true
-        }
+        _ if super::move_cursor(action, &mut state.app_reg.sign_ins_cursor, len) => true,
         Action::SetWindowHour => set_window(state, AccessWindow::Hour),
         Action::SetWindowDay => set_window(state, AccessWindow::Day),
         Action::SetWindowWeek => set_window(state, AccessWindow::Week),

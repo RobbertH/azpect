@@ -7,8 +7,6 @@
 //! rather than holding their own `reqwest::Client`. This keeps connection pools
 //! shared, retry policy uniform, and tracing redaction in one place.
 
-#![allow(dead_code, unused_variables)]
-
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -112,6 +110,70 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|secs| secs.min(MAX_RETRY_AFTER_SECS))
+}
+
+/// Cap an error body a module read itself (outside [`send_with_retry`]) before
+/// it goes into an error message.
+pub(crate) fn truncate_error_body(s: &str) -> String {
+    const LIMIT: usize = 1024;
+    if s.len() <= LIMIT {
+        s.to_string()
+    } else {
+        let mut end = LIMIT;
+        while !s.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
+    }
+}
+
+/// Escape a value for interpolation inside a double-quoted KQL string literal.
+pub(crate) fn escape_kql(value: &str) -> String {
+    value.replace('\\', r"\\").replace('"', r#"\""#)
+}
+
+/// Percent-encode everything outside the RFC 3986 unreserved set — for one
+/// path segment or query value, where `/` must not survive.
+pub(crate) fn percent_encode(s: &str) -> String {
+    encode_except(s, false)
+}
+
+/// [`percent_encode`], but `/` passes through — for a multi-segment path such
+/// as a blob name or a repository.
+pub(crate) fn percent_encode_path(s: &str) -> String {
+    encode_except(s, true)
+}
+
+fn encode_except(s: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/')
+        {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Extract a page's `nextLink` as an [`ArmClient`]-relative path (the client
+/// prepends `ARM_BASE`). A `nextLink` on a foreign host is not followed; ARM
+/// never does this in practice, so warn-and-stop is the safe reading.
+fn next_link_path(resp: &serde_json::Value) -> Option<String> {
+    let link = resp
+        .get("nextLink")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?;
+    match link.strip_prefix(ARM_BASE) {
+        Some(path) => Some(path.to_string()),
+        None => {
+            tracing::warn!("ignoring nextLink not rooted at {ARM_BASE}: {link}");
+            None
+        }
+    }
 }
 
 /// Read up to `ERROR_BODY_EXCERPT` chars of the body to attach to error messages.
@@ -280,22 +342,36 @@ impl ArmClient {
         .await
     }
 
-    /// `PATCH https://management.azure.com{path}` with `body` as the JSON
-    /// payload. Used for partial-update writes (e.g. a Container App resource,
-    /// where we send only `{properties:{template}}` to avoid replaying read-only
-    /// fields; ARM applies it as a merge and spins a new revision).
-    pub async fn patch(
+    /// GET `first_path` (with `query`) and every `nextLink` page after it,
+    /// returning the raw page envelopes (each with its own `value` array).
+    /// Stops with a `tracing::warn` naming `what` at `max_pages`, so one huge
+    /// collection can't stall a view forever.
+    pub async fn get_all_pages(
         &self,
-        path: &str,
-        body: &serde_json::Value,
-    ) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{ARM_BASE}{path}");
-        send_with_retry(&self.http, &self.auth, SCOPE_ARM, |http| {
-            http.request(Method::PATCH, &url)
-                .header(CONTENT_TYPE, "application/json")
-                .json(body)
-        })
-        .await
+        first_path: &str,
+        query: &[(&str, &str)],
+        max_pages: usize,
+        what: &str,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let mut pages = Vec::new();
+        let mut resp = self.get(first_path, query).await?;
+        loop {
+            let next = next_link_path(&resp);
+            pages.push(resp);
+            if pages.len() >= max_pages && next.is_some() {
+                tracing::warn!(
+                    "{what}: stopping after {max_pages} pages; more rows exist beyond the cap"
+                );
+                break;
+            }
+            match next {
+                // nextLink embeds the api-version and skip token in its query
+                // string, so no extra query params on follow-up requests.
+                Some(path) => resp = self.get(&path, &[]).await?,
+                None => break,
+            }
+        }
+        Ok(pages)
     }
 }
 
@@ -643,5 +719,29 @@ mod tests {
         let h = headers_with_retry_after("Wed, 21 Oct 2026 07:28:00 GMT");
         assert_eq!(retry_after_secs(&h), None);
         assert_eq!(retry_after_secs(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn next_link_path_strips_arm_base_and_rejects_foreign_hosts() {
+        let resp = serde_json::json!({
+            "value": [],
+            "nextLink": "https://management.azure.com/x/queues?api-version=2021-11-01&$skipToken=y"
+        });
+        assert_eq!(
+            next_link_path(&resp).as_deref(),
+            Some("/x/queues?api-version=2021-11-01&$skipToken=y")
+        );
+        assert_eq!(next_link_path(&serde_json::json!({ "value": [] })), None);
+        assert_eq!(next_link_path(&serde_json::json!({ "nextLink": "" })), None);
+        let foreign = serde_json::json!({ "nextLink": "https://evil.example.com/x" });
+        assert_eq!(next_link_path(&foreign), None);
+    }
+
+    #[test]
+    fn truncate_error_body_bounds_oversized_strings() {
+        let big = "x".repeat(5_000);
+        let out = truncate_error_body(&big);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 1_025);
     }
 }

@@ -80,11 +80,7 @@ fn main() -> Result<()> {
                 if cli.demo {
                     println!("demo mode: no real credential; mock subscriptions follow.");
                 }
-                let subs = if cli.demo {
-                    azpect::azure::demo::subscriptions()
-                } else {
-                    azpect::azure::subscriptions::list(&auth).await?
-                };
+                let subs = azpect::azure::subscriptions::list(&auth).await?;
                 println!("Resolved {} subscription(s):", subs.len());
                 for s in &subs {
                     println!("  {}  {}  ({})", s.id, s.display_name, s.state);

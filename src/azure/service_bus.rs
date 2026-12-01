@@ -29,13 +29,11 @@
 //!   [`MAX_PAGES`] pages with a `tracing::warn` when the cap is hit (mirrors
 //!   the warn-and-stop precedent in `storage.rs` / `key_vault.rs`).
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 
 use crate::azure::auth::AzureAuth;
-use crate::azure::client::{ArmClient, ARM_BASE};
+use crate::azure::client::ArmClient;
 
 /// API version for the queues / topics / subscriptions control-plane endpoints.
 const SERVICE_BUS_API_VERSION: &str = "2021-11-01";
@@ -172,6 +170,9 @@ pub async fn list_namespaces(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<ServiceBusNamespace>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sb_namespaces(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -212,9 +213,18 @@ pub async fn list_queues(
     auth: &AzureAuth,
     namespace: &ServiceBusNamespace,
 ) -> anyhow::Result<Vec<ServiceBusQueue>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sb_queues(namespace));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{}/queues", namespace.id);
-    let pages = get_all_pages(&client, &path, "queues", &namespace.name)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[("api-version", SERVICE_BUS_API_VERSION)],
+            MAX_PAGES,
+            &format!("service bus queues for {}", namespace.name),
+        )
         .await
         .with_context(|| format!("list service bus queues for {}", namespace.name))?;
     Ok(pages.iter().flat_map(parse_queues_json).collect())
@@ -226,9 +236,18 @@ pub async fn list_topics(
     auth: &AzureAuth,
     namespace: &ServiceBusNamespace,
 ) -> anyhow::Result<Vec<ServiceBusTopic>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sb_topics(namespace));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{}/topics", namespace.id);
-    let pages = get_all_pages(&client, &path, "topics", &namespace.name)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[("api-version", SERVICE_BUS_API_VERSION)],
+            MAX_PAGES,
+            &format!("service bus topics for {}", namespace.name),
+        )
         .await
         .with_context(|| format!("list service bus topics for {}", namespace.name))?;
     Ok(pages.iter().flat_map(parse_topics_json).collect())
@@ -243,9 +262,18 @@ pub async fn list_subscriptions(
     namespace: &ServiceBusNamespace,
     topic_name: &str,
 ) -> anyhow::Result<Vec<ServiceBusSubscription>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sb_subscriptions(namespace, topic_name));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{}/topics/{}/subscriptions", namespace.id, topic_name);
-    let pages = get_all_pages(&client, &path, "subscriptions", &namespace.name)
+    let pages = client
+        .get_all_pages(
+            &path,
+            &[("api-version", SERVICE_BUS_API_VERSION)],
+            MAX_PAGES,
+            &format!("service bus subscriptions for {}", namespace.name),
+        )
         .await
         .with_context(|| {
             format!(
@@ -254,57 +282,6 @@ pub async fn list_subscriptions(
             )
         })?;
     Ok(pages.iter().flat_map(parse_subscriptions_json).collect())
-}
-
-/// GET `first_path` and every `nextLink` page after it, returning the raw page
-/// envelopes (each with its own `value` array). Stops with a `tracing::warn`
-/// at [`MAX_PAGES`] so one huge namespace can't stall the view forever.
-async fn get_all_pages(
-    client: &ArmClient,
-    first_path: &str,
-    what: &str,
-    namespace_name: &str,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let mut pages = Vec::new();
-    let mut resp = client
-        .get(first_path, &[("api-version", SERVICE_BUS_API_VERSION)])
-        .await?;
-    loop {
-        let next = next_link_path(&resp);
-        pages.push(resp);
-        if pages.len() >= MAX_PAGES && next.is_some() {
-            tracing::warn!(
-                "service bus {what} for {namespace_name}: stopping after {MAX_PAGES} pages; \
-                 more entities exist beyond the cap"
-            );
-            break;
-        }
-        match next {
-            // nextLink embeds the api-version (and skip token) in its query
-            // string, so no extra query params on follow-up requests.
-            Some(path) => resp = client.get(&path, &[]).await?,
-            None => break,
-        }
-    }
-    Ok(pages)
-}
-
-/// Extract a page's `nextLink` as an [`ArmClient`]-relative path (the client
-/// prepends `ARM_BASE`). A `nextLink` pointing at a foreign host would be
-/// re-rooted onto ARM_BASE at best and is not followed; ARM never does this
-/// in practice, so warn-and-stop is the safe reading.
-fn next_link_path(resp: &serde_json::Value) -> Option<String> {
-    let link = resp
-        .get("nextLink")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-    match link.strip_prefix(ARM_BASE) {
-        Some(path) => Some(path.to_string()),
-        None => {
-            tracing::warn!("ignoring nextLink not rooted at {ARM_BASE}: {link}");
-            None
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -712,22 +689,6 @@ mod tests {
         });
         let subs = parse_subscriptions_json(&body);
         assert_eq!(subs[0].name, "audit");
-    }
-
-    #[test]
-    fn next_link_path_strips_arm_base_and_rejects_foreign_hosts() {
-        let resp = json!({
-            "value": [],
-            "nextLink": "https://management.azure.com/x/queues?api-version=2021-11-01&$skipToken=y"
-        });
-        assert_eq!(
-            next_link_path(&resp).as_deref(),
-            Some("/x/queues?api-version=2021-11-01&$skipToken=y")
-        );
-        assert_eq!(next_link_path(&json!({ "value": [] })), None);
-        assert_eq!(next_link_path(&json!({ "nextLink": "" })), None);
-        let foreign = json!({ "nextLink": "https://evil.example.com/x" });
-        assert_eq!(next_link_path(&foreign), None);
     }
 
     #[test]

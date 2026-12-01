@@ -8,8 +8,6 @@
 //! revision name, image tag, replica count, scale floor/ceiling), so we parse
 //! both in one pass and return them together — saves a second round trip.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 use serde::Deserialize;
 

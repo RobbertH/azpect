@@ -13,8 +13,6 @@
 //! right-truncation used in row columns: for navigation, the user needs both
 //! ends of the path to know "where am I, where did I come from".
 
-#![allow(dead_code)]
-
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -31,6 +29,7 @@ pub const SEP: &str = " > ";
 /// Compute the breadcrumb path for the current view as a list of segments
 /// (root → leaf). Returned as `Vec<String>` so callers can decide how to join /
 /// style; see [`render`] for the styled form.
+#[cfg(test)]
 pub fn breadcrumb(state: &AppState) -> String {
     segments(state).join(SEP)
 }
@@ -220,7 +219,7 @@ pub(crate) fn segments(state: &AppState) -> Vec<String> {
             if let Some(acc) = state.storage.selected_account.as_ref() {
                 s.push(acc.name.clone());
             }
-            if let Some(container) = state.storage.access_scope.as_deref() {
+            if let Some(container) = state.storage.access.scope.as_deref() {
                 s.push(container.to_string());
             }
             s.push("access log".to_string());
@@ -253,7 +252,7 @@ pub(crate) fn segments(state: &AppState) -> Vec<String> {
             if let Some(reg) = state.registry.selected_registry.as_ref() {
                 s.push(reg.name.clone());
             }
-            if let Some(repo) = state.registry.access_scope.as_deref() {
+            if let Some(repo) = state.registry.access.scope.as_deref() {
                 s.push(repo.to_string());
             }
             s.push("access log".to_string());
@@ -355,7 +354,7 @@ pub(crate) fn segments(state: &AppState) -> Vec<String> {
             if let Some(v) = state.key_vault.selected_vault.as_ref() {
                 s.push(v.name.clone());
             }
-            if let Some(scope) = state.key_vault.access_scope.as_ref() {
+            if let Some(scope) = state.key_vault.access.scope.as_ref() {
                 s.push(scope.path());
             }
             s.push("access log".to_string());

@@ -11,8 +11,6 @@
 //! (The struct keeps the historical `ContainerAppOverview` name; it now carries
 //! more than limits, all read from the one GET so there's no extra round trip.)
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 
 use crate::azure::auth::AzureAuth;

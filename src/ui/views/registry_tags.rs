@@ -1,12 +1,10 @@
 //! Container Registry tags drill-in: lists tags for the pinned repository
 //! inside the pinned registry. Terminal leaf in the registry chain.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use crate::ui::events::Action;
@@ -14,7 +12,6 @@ use crate::ui::state::{AppState, RegistryCache};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str = "j/k move  / filter  Esc back  r refresh  y yank ref  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -67,33 +64,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(key) = key else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no repository selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no repository selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.registry.tags_error.get(&key) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -102,32 +83,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.registry.tags_pending.contains(&key);
     match tags {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading tags …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading tags …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load tags.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load tags.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no tags pushed for this repository.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no tags match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "no tags match the current filter.", theme);
         }
         Some(_) => {
             let widths = [Constraint::Min(8)];
@@ -174,11 +144,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Fully-qualified `{login_server}/{repo}:{tag}` for the currently-highlighted
@@ -216,67 +182,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .filtered_tags(&registry_id, &repository)
         .len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.registry.tags_filter_active || !state.registry.tags_filter.value().is_empty())
-    {
-        state.registry.tags_filter_active = false;
-        state.registry.tags_filter.reset();
-        state.registry.tags_cursor = 0;
-        return true;
-    }
-
-    if state.registry.tags_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.registry.tags_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.registry.tags_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.registry.tags_filter,
+        &mut state.registry.tags_filter_active,
+        &mut state.registry.tags_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.registry.tags_cursor = (state.registry.tags_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.registry.tags_cursor = state.registry.tags_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.registry.tags_cursor = (state.registry.tags_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.registry.tags_cursor = state.registry.tags_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.registry.tags_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.registry.tags_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.registry.tags_cursor, len) => true,
         Action::StartSearch => {
             state.registry.tags_filter.reset();
             state.registry.tags_cursor = 0;

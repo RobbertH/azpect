@@ -4,8 +4,6 @@
 //! are shared with the Apis Detail view via [`super::metric_chart`]; only the
 //! header and the percentage summary line are SQL-specific.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -36,11 +34,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
     let Some(resource) = state.sql.selected.as_ref() else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no sql resource selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, chunks[0]);
+        super::muted_line(frame, chunks[0], "no sql resource selected.", theme);
         render_footer(frame, chunks[1], state, theme);
         return;
     };

@@ -5,8 +5,6 @@
 //! [`crate::ui::views::detail::env_vars_for`]; this view only owns scroll +
 //! reveal state ([`crate::ui::state::EnvVarsView`]).
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,6 +13,7 @@ use ratatui::Frame;
 
 use tui_input::Input;
 
+use super::truncate_ellipsis;
 use crate::azure::resources::{Resource, ResourceKind};
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, EnvVarEdit, EnvVarEditMode, EnvVarEditPhase, EnvVarField};
@@ -24,7 +23,6 @@ use crate::ui::views::edge_scroll;
 
 const FOOTER: &str =
     "x reveal/hide  Enter open kv ref  ^E edit  ^N add  h/l scroll  y yank  j/k move  Esc back";
-const HALF_PAGE: usize = 10;
 /// Characters scrolled per `h`/`l` press for long revealed values.
 const H_SCROLL_STEP: usize = 8;
 /// Fixed-width mask so a value's length doesn't leak while hidden.
@@ -79,11 +77,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     render_body(frame, inner, state, resource, theme);
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        FOOTER,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(footer, chunks[2]);
+    super::muted_line(frame, chunks[2], FOOTER, theme);
 }
 
 fn render_body(
@@ -128,6 +122,7 @@ fn render_body(
     let cursor = state.env_vars_view.cursor.min(vars.len() - 1);
     let revealed = state.env_vars_view.revealed;
     let (bar, area) = crate::ui::rows::split_bar(state, area);
+    let (gutter, area) = crate::ui::rows::split_gutter(area, vars.len(), state.config.line_numbers);
     let visible = area.height as usize;
     let scroll = edge_scroll(&state.env_vars_view.view_top, cursor, vars.len(), visible);
 
@@ -145,7 +140,7 @@ fn render_body(
             let selected = state.rows.selects(i, cursor);
             let name = format!(
                 "{:<width$}",
-                truncate_right(&v.name, NAME_COL),
+                truncate_ellipsis(&v.name, NAME_COL),
                 width = NAME_COL
             );
             let value = if revealed {
@@ -175,7 +170,7 @@ fn render_body(
                 // is one container's entry (env vars are exploded per container).
                 let attr = format!(
                     "{:<width$}",
-                    truncate_right(v.attribution.as_deref().unwrap_or(""), ATTR_COL),
+                    truncate_ellipsis(v.attribution.as_deref().unwrap_or(""), ATTR_COL),
                     width = ATTR_COL
                 );
                 spans.push(Span::raw("  "));
@@ -192,6 +187,7 @@ fn render_body(
         .collect();
 
     frame.render_widget(Paragraph::new(lines), area);
+    crate::ui::rows::number_rows(frame, gutter, area, scroll, (cursor, vars.len()), theme);
     // Masked values stay out of the searchable text until revealed.
     let texts = || {
         vars.iter()
@@ -219,36 +215,7 @@ fn render_body(
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = selected_env_len(state);
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.env_vars_view.cursor = (state.env_vars_view.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.env_vars_view.cursor = state.env_vars_view.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.env_vars_view.cursor = (state.env_vars_view.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.env_vars_view.cursor = state.env_vars_view.cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.env_vars_view.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.env_vars_view.cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.env_vars_view.cursor, len) => true,
         Action::MoveRight => {
             // Scroll long revealed values into view. Clamp so we never scroll
             // the longest value entirely off the left edge.
@@ -417,19 +384,6 @@ fn selected_env_len(state: &AppState) -> usize {
         .and_then(|r| env_vars_for(state, &r.id, r.kind))
         .map(|v| v.len())
         .unwrap_or(0)
-}
-
-fn truncate_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    if max <= 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

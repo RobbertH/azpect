@@ -1,8 +1,6 @@
 //! Resource Graph KQL query that enumerates Function Apps, Web Apps, APIM
 //! instances, and Container Apps across the supplied subscriptions in one call.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -197,6 +195,9 @@ const MAX_PAGES: usize = 5;
 /// to [`MAX_PAGES`] pages, so tenants past the single-page limit aren't
 /// silently truncated.
 pub async fn list(auth: &AzureAuth, subscription_ids: &[String]) -> anyhow::Result<Vec<Resource>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::resources(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let mut resources: Vec<Resource> = Vec::new();

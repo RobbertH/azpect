@@ -21,8 +21,6 @@
 //! tmux/wezterm/kitty). We pre-truncate at [`MAX_PAYLOAD`] so a 1 MB log line
 //! doesn't get silently dropped.
 
-#![allow(dead_code)]
-
 use std::io::{self, Write};
 
 /// Maximum number of *raw* bytes we attempt to copy. Larger payloads are

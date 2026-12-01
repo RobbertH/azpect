@@ -15,8 +15,6 @@
 //! fall back to v1.0 without the event-type filter (interactive sign-ins
 //! only) and say so via [`SignInPage::note`].
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -100,6 +98,13 @@ pub async fn fetch(
     window: &AccessWindow,
     exclude_self: bool,
 ) -> anyhow::Result<SignInPage> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::app_registration_sign_ins(
+            app_id,
+            window,
+            exclude_self,
+        ));
+    }
     // Resolve "me" from the same token the query will use — no extra call.
     let hidden = if exclude_self {
         let identity = SelfIdentity::from_token(&auth.token(SCOPE_GRAPH).await?);

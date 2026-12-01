@@ -12,8 +12,6 @@
 //! questions need lookback); changing it drops both buffers and refetches,
 //! guarded by `SqlAuditState::generation` like the KV access view.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -246,11 +244,12 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             frame.render_widget(p, body_area);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "press r to load the audit roll-up.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(rows) if rows.is_empty() && silent.is_empty() && audit.db_users.is_none() => {
             // Zero rows is ambiguous: nothing happened, or nothing is being
@@ -263,11 +262,12 @@ fn render_principals(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             frame.render_widget(p, body_area);
         }
         Some(_) if filtered.is_empty() && silent.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no principals match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let rows = &filtered;
@@ -500,25 +500,23 @@ fn render_events(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             frame.render_widget(p, body_area);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load audit events.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load audit events.", theme);
         }
         Some([]) => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no audit events for this principal in this window.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if visible.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no rows match the current action filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let rows = &visible;
@@ -610,11 +608,7 @@ fn render_event_detail(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     frame.render_widget(block, chunks[0]);
 
     let Some(e) = selected_event(state) else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no event selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no event selected.", theme);
         render_footer(frame, chunks[1], DETAIL_FOOTER, theme);
         return;
     };
@@ -716,7 +710,9 @@ fn render_event_detail(frame: &mut Frame, area: Rect, state: &AppState, theme: &
         }
     }
 
-    audit.detail_pager.render(frame, inner, &lines, theme);
+    audit
+        .detail_pager
+        .render(frame, inner, &lines, state.config.line_numbers, theme);
     render_footer(frame, chunks[1], DETAIL_FOOTER, theme);
 }
 
@@ -834,11 +830,7 @@ fn render_window_input(frame: &mut Frame, inner: Rect, state: &AppState, theme: 
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, hint: &'static str, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        hint,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, hint, theme);
 }
 
 /// The shared windowed footer of the principals / events views: `prefix`,
@@ -1107,34 +1099,7 @@ fn handle_principals(action: Action, state: &mut AppState) -> bool {
     };
     let audit = &mut state.sql.audit;
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                audit.cursor = (audit.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            audit.cursor = audit.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                audit.cursor = (audit.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            audit.cursor = audit.cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            audit.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            audit.cursor = len.saturating_sub(1);
-            true
-        }
+        _ if super::move_cursor(action, &mut audit.cursor, len) => true,
         Action::OpenSelected => {
             if let Some(principal) = drill_target {
                 audit.selected_principal = Some(principal);

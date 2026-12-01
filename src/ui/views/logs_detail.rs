@@ -2,8 +2,6 @@
 //! logs table; reads `LogsCache::scroll` to pick the line and `detail_scroll`
 //! for its own j/k navigation.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -11,7 +9,6 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::azure::logs::LogLine;
-use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
@@ -52,7 +49,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if let Some(line) = selected_line(state) {
         // The shared pager owns wrapping, the cursor, search and selection.
         let body = build_body(line, theme);
-        state.logs.detail_pager.render(frame, inner, &body, theme);
+        state
+            .logs
+            .detail_pager
+            .render(frame, inner, &body, state.config.line_numbers, theme);
     } else if inner.height > 0 {
         let p = Paragraph::new(Line::from(Span::styled(
             "no log line selected.",
@@ -62,11 +62,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         frame.render_widget(p, inner);
     }
 
-    let footer = Paragraph::new(Line::from(Span::styled(
+    super::muted_line(
+        frame,
+        chunks[2],
         format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(footer, chunks[2]);
+        theme,
+    );
 }
 
 /// Resolve the currently-selected log line from `state.logs.scroll`. Goes
@@ -187,18 +188,13 @@ pub fn yank_text(line: &LogLine) -> String {
     s
 }
 
-/// Movement, search, selection and yank all live in the shared pager (see
-/// `AppState::active_pager`); the view has no keys of its own.
-pub fn handle(action: Action, state: &mut AppState) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::azure::logs::LogLevel;
     use crate::azure::resources::{Resource, ResourceKind};
     use crate::config::Config;
+    use crate::ui::events::Action;
     use crate::ui::state::View;
     use chrono::{TimeZone, Utc};
     use ratatui::backend::TestBackend;

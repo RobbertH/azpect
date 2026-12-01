@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::azure::auth::AzureAuth;
-use crate::azure::client::LogsClient;
+use crate::azure::client::{escape_kql, LogsClient};
 use crate::azure::key_vault_logs::AccessWindow;
 use crate::azure::sql::{SqlKind, SqlResource};
 
@@ -190,6 +190,9 @@ pub async fn fetch_principals(
     target: &AuditTarget,
     window: &AccessWindow,
 ) -> anyhow::Result<PrincipalsPage> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sql_audit_principals(window, target));
+    }
     let kql = build_principals_kql(target.database.as_deref());
     let client = LogsClient::new(auth.clone())?;
     let resp = query_with_fallback(&client, target, &kql, &window.timespan()).await?;
@@ -214,6 +217,13 @@ pub async fn fetch_events(
     errors_only: bool,
     before: Option<DateTime<Utc>>,
 ) -> anyhow::Result<EventsPage> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sql_audit_events(
+            window,
+            principal,
+            errors_only,
+        ));
+    }
     let kql = build_events_kql(target.database.as_deref(), principal, errors_only, before);
     let client = LogsClient::new(auth.clone())?;
     let resp = query_with_fallback(&client, target, &kql, &window.timespan()).await?;
@@ -266,11 +276,6 @@ async fn query_with_fallback(
             None => Err(e),
         },
     }
-}
-
-/// Escape a value for interpolation inside a double-quoted KQL string literal.
-fn escape_kql(value: &str) -> String {
-    value.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
 /// The normalizing base: both table modes unioned into one column set

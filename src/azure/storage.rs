@@ -37,15 +37,13 @@
 //!   only ever *peeked* (`peekonly=true`) — never received, which would make
 //!   them invisible to the real consumer and bump their dequeue count.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 
 use crate::azure::auth::AzureAuth;
-use crate::azure::client::{ArmClient, StorageClient};
+use crate::azure::client::{percent_encode_path, ArmClient, StorageClient};
 
 /// Storage account discovered via Resource Graph.
 #[derive(Clone, Debug)]
@@ -301,6 +299,9 @@ pub async fn list_accounts(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<StorageAccount>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_accounts(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -343,6 +344,9 @@ pub async fn list_containers(
     auth: &AzureAuth,
     account: &StorageAccount,
 ) -> anyhow::Result<Vec<BlobContainer>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_containers(account));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!(
         "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Storage/storageAccounts/{}/blobServices/default/containers",
@@ -373,6 +377,9 @@ pub async fn fetch_account_overview_stats(
     auth: &AzureAuth,
     account: &StorageAccount,
 ) -> anyhow::Result<StorageAccountStats> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_overview(account));
+    }
     let account_scope = OverviewScope {
         path: account.id.clone(),
         metrics: ACCOUNT_METRICS,
@@ -616,17 +623,25 @@ pub async fn list_blobs(
     prefix: &str,
     marker: Option<&str>,
 ) -> anyhow::Result<BlobPage> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_blobs(
+            account_name,
+            container,
+            prefix,
+            marker,
+        ));
+    }
     let client = StorageClient::new(auth.clone())?;
     let mut url = format!(
         "https://{account_name}.blob.core.windows.net/{container}?restype=container&comp=list&delimiter=%2F&maxresults={LIST_BLOBS_PAGE_SIZE}"
     );
     if !prefix.is_empty() {
         url.push_str("&prefix=");
-        url.push_str(&urlencode(prefix));
+        url.push_str(&percent_encode_path(prefix));
     }
     if let Some(m) = marker.filter(|m| !m.is_empty()) {
         url.push_str("&marker=");
-        url.push_str(&urlencode(m));
+        url.push_str(&percent_encode_path(m));
     }
 
     let body = client
@@ -657,6 +672,12 @@ pub async fn measure_container(
     container: &str,
     mut on_page: impl FnMut(ContainerSize),
 ) -> anyhow::Result<ContainerSize> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_container_size(
+            account_name,
+            container,
+        ));
+    }
     let client = StorageClient::new(auth.clone())?;
     let base = format!(
         "https://{account_name}.blob.core.windows.net/{container}?restype=container&comp=list&maxresults={SIZE_WALK_PAGE_SIZE}"
@@ -667,7 +688,7 @@ pub async fn measure_container(
         let mut url = base.clone();
         if let Some(m) = marker.as_deref() {
             url.push_str("&marker=");
-            url.push_str(&urlencode(m));
+            url.push_str(&percent_encode_path(m));
         }
         let body = client
             .get_xml(&url)
@@ -702,10 +723,17 @@ pub async fn preview_blob(
     blob: &str,
     max_bytes: u64,
 ) -> anyhow::Result<BlobPreview> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::blob_preview(
+            account_name,
+            container,
+            blob,
+        ));
+    }
     let client = StorageClient::new(auth.clone())?;
     let url = format!(
         "https://{account_name}.blob.core.windows.net/{container}/{}",
-        encode_blob_path(blob)
+        percent_encode_path(blob)
     );
 
     let headers = client
@@ -761,6 +789,9 @@ pub async fn list_queues(
     auth: &AzureAuth,
     account: &StorageAccount,
 ) -> anyhow::Result<QueueListing> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_queues(account));
+    }
     use futures::StreamExt;
 
     let arm = ArmClient::new(auth.clone())?;
@@ -846,6 +877,12 @@ pub async fn peek_messages(
     account_name: &str,
     queue: &str,
 ) -> anyhow::Result<Vec<QueueMessage>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::storage_queue_messages(
+            account_name,
+            queue,
+        ));
+    }
     let client = StorageClient::new(auth.clone())?;
     let url = format!(
         "https://{account_name}.queue.core.windows.net/{queue}/messages?peekonly=true&numofmessages={PEEK_MAX_MESSAGES}"
@@ -1240,37 +1277,6 @@ fn xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     Some(body[start..start + end].trim()).filter(|s| !s.is_empty())
 }
 
-/// Minimal percent-encoder for query-string values. Avoids pulling in
-/// `percent-encoding` for the one place we need to escape a user prefix.
-fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        let ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
-        if ok {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// Encode a blob path for inclusion in a URL while preserving `/` separators
-/// (Azure treats `/` in blob names as a visual hierarchy, not a path delimiter,
-/// but the bytes are passed through unencoded).
-fn encode_blob_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        let ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
-        if ok {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
@@ -1304,7 +1310,7 @@ fn should_preview_as_text(content_type: Option<&str>, content_length: u64) -> bo
     }
 }
 
-fn human_bytes(n: u64) -> String {
+pub(crate) fn human_bytes(n: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
@@ -1670,9 +1676,9 @@ mod tests {
 
     #[test]
     fn url_encoders_preserve_slashes_and_escape_spaces() {
-        assert_eq!(urlencode("foo bar/baz"), "foo%20bar/baz");
+        assert_eq!(percent_encode_path("foo bar/baz"), "foo%20bar/baz");
         assert_eq!(
-            encode_blob_path("dir/with space/file.txt"),
+            percent_encode_path("dir/with space/file.txt"),
             "dir/with%20space/file.txt"
         );
     }

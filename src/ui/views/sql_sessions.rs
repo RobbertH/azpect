@@ -9,8 +9,6 @@
 //! the exact statement, and `sql_live_queries = false` in config.toml
 //! disables it entirely.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -25,7 +23,6 @@ use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str = "j/k move  r refresh (runs the query again)  y yank  Esc back  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let sessions = &state.sql.sessions;
@@ -110,11 +107,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(p, body_area);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to query open sessions.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to query open sessions.", theme);
         }
         Some([]) => {
             let p = Paragraph::new(Text::styled(
@@ -238,11 +231,7 @@ fn build_row<'a>(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Yank the selected session line: raw login (plus resolved name), timings,
@@ -275,34 +264,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = state.sql.sessions.rows.as_deref().map_or(0, <[_]>::len);
     let sessions = &mut state.sql.sessions;
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                sessions.cursor = (sessions.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            sessions.cursor = sessions.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                sessions.cursor = (sessions.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            sessions.cursor = sessions.cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            sessions.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            sessions.cursor = len.saturating_sub(1);
-            true
-        }
+        _ if super::move_cursor(action, &mut sessions.cursor, len) => true,
         Action::Back => {
             state.view = sessions.return_view.take().unwrap_or(View::SqlResources);
             true

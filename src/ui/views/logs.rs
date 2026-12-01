@@ -2,8 +2,6 @@
 //! with an errors-only toggle, a wrap toggle, and the same `1/7` window
 //! control as the detail view.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::Offset;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,7 +21,8 @@ use crate::ui::theme::Theme;
 
 // The main footer is assembled in [`footer_line_for`] so the active window's
 // `0`/`1`/`7` token lights up; only the search-mode variant stays a constant.
-const FOOTER_HINT_SEARCH: &str = "type to search  Enter jump  Esc cancel";
+const FOOTER_HINT_SEARCH: &str =
+    "type to search  Enter search loaded rows  Ctrl-s query the server  Esc cancel";
 const HALF_PAGE: usize = 10;
 const H_SCROLL_STEP: usize = 8;
 /// Minimum visible characters that should remain on the longest line at the
@@ -116,6 +115,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 format!("· {} ", state.logs.range.label()),
                 Style::default().fg(theme.muted),
             ));
+        }
+        // Fetch-in-flight indicator, worded like the API list's and placed ahead
+        // of the other chips so a long header never clips it: only when
+        // rows are already showing (otherwise the body's "Loading logs…"
+        // conveys it). After a scope change those rows are the previous
+        // scope's, kept up until the new page lands — say so, since the
+        // filter chips beside this already describe the *new* scope.
+        if state.logs.loading
+            && state
+                .logs
+                .by_resource
+                .get(&r.id)
+                .is_some_and(|lines| !lines.is_empty())
+        {
+            let label = if state.logs.stale {
+                "· updating… showing previous rows "
+            } else {
+                "· updating… "
+            };
+            header_spans.push(Span::styled(label, Style::default().fg(theme.accent)));
         }
         // Buffer status: row count, plus a hint about whether more older rows
         // are reachable. Lets the user see why G stops where it does, and
@@ -216,6 +235,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 ));
             }
         }
+        if let Some(term) = state.logs.server_query.as_deref() {
+            // Loud on purpose: the buffer is a filtered slice, not the feed.
+            header_spans.push(Span::styled(
+                format!("· server filter: \"{term}\" (Esc clears) "),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         if state.logs.search_active || !state.logs.search_input.value().is_empty() {
             header_spans.push(Span::styled(
                 format!("· /{} ", state.logs.search_input.value()),
@@ -230,20 +258,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
-            ));
-        }
-        // Reload-in-flight indicator: only useful when we already have lines
-        // showing (otherwise the body's "Loading logs…" already conveys it).
-        if state.logs.loading
-            && state
-                .logs
-                .by_resource
-                .get(&r.id)
-                .is_some_and(|lines| !lines.is_empty())
-        {
-            header_spans.push(Span::styled(
-                "· refreshing… ",
-                Style::default().fg(theme.muted),
             ));
         }
     } else {
@@ -376,7 +390,7 @@ fn footer_line_for(state: &AppState, theme: &Theme) -> Line<'static> {
         ));
     }
     let mut segments: Vec<(String, bool)> = vec![(
-        "j/k scroll  h/l ← →  Enter detail  / search  n/N next/prev match  y yank  V select  e errors-only (off→context)  H hide /health  t live tail  Tab source  s shell  w wrap  r refresh"
+        "j/k scroll  h/l ← →  Enter detail  / search  Ctrl-s search server-side  n/N next/prev match  y yank  V select  e errors-only (off→context)  H hide /health  t live tail  Tab source  s shell  w wrap  r refresh"
             .to_string(),
         false,
     )];
@@ -449,6 +463,8 @@ fn render_table(
         .fg(Color::Black)
         .add_modifier(Modifier::BOLD);
 
+    let (gutter, area) =
+        crate::ui::rows::split_gutter(area, lines.len(), state.config.line_numbers);
     // Header is rendered above the data rows by the Table widget, so the
     // available data rows occupy `area.height - 1` cells of vertical space.
     let data_height = (area.height as usize).saturating_sub(1).max(1);
@@ -492,6 +508,8 @@ fn render_table(
     );
     state.logs.view_top.set(start);
 
+    // Height of each drawn row, so the line numbers can follow wrapped rows.
+    let mut row_heights: Vec<u16> = Vec::with_capacity(end - start + 1);
     let rows: Vec<Row> = lines[start..=end]
         .iter()
         .enumerate()
@@ -514,6 +532,7 @@ fn render_table(
             let (message_text, message_lines) =
                 cell_text(&message_view, query, msg_w, wrap, theme.fg, hi_style);
             let row_h = source_lines.max(message_lines).max(1) as u16;
+            row_heights.push(row_h);
 
             let row = Row::new(vec![
                 Cell::from(Span::styled(ts, Style::default().fg(theme.muted))),
@@ -548,6 +567,13 @@ fn render_table(
         )
         .column_spacing(COLUMN_SPACING);
     frame.render_widget(table, area);
+    // One header row, then the rows at their (possibly wrapped) heights.
+    let mut y = area.y + 1;
+    for (off, h) in row_heights.into_iter().enumerate() {
+        let i = start + off;
+        crate::ui::rows::paint_number(frame, gutter, y, i, i == cursor, theme);
+        y = y.saturating_add(h);
+    }
 }
 
 /// Character count of the longest cached message for the currently-selected
@@ -1039,6 +1065,29 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .map(|r| state.visible_log_lines(&r.id).len())
         .unwrap_or(0);
 
+    // `Ctrl-s`: run the query server-side. Handled ahead of the search-box
+    // block because it is that box's second commit key (Enter stays local).
+    if action == Action::ServerSearch {
+        if live_tail_active(state) {
+            state.set_status("not available in live tail — t returns to history");
+            return true;
+        }
+        state.logs.search_active = false;
+        let query = state.logs.search_input.value().trim().to_string();
+        if query.is_empty() {
+            state.set_status("type a / search first — Ctrl-s then runs it server-side");
+        } else if state.logs.server_query.as_deref() == Some(query.as_str()) {
+            state.set_status("already filtered server-side — Esc clears the filter");
+        } else {
+            state.set_status(format!(
+                "querying the server for \"{query}\" across the {} window…",
+                state.logs.range.label()
+            ));
+            set_server_query(state, Some(query));
+        }
+        return true;
+    }
+
     // Search-input focus: only a small set of actions reach this handler — the
     // raw keystrokes flow into `logs.search_input` via app.rs. Esc cancels
     // AND clears the query (matching the storage views — "Esc removes the
@@ -1091,6 +1140,15 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // handler (see `back_is_not_consumed_by_view`).
     if state.logs.visual_anchor.is_some() && action == Action::Back {
         state.logs.visual_anchor = None;
+        return true;
+    }
+
+    // A server-side search narrows the whole buffer; Esc undoes it (back to
+    // the unfiltered feed) before it is allowed to leave the view.
+    if state.logs.server_query.is_some() && action == Action::Back {
+        set_server_query(state, None);
+        state.logs.search_input.reset();
+        state.set_status("server filter cleared");
         return true;
     }
 
@@ -1154,33 +1212,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 anchor.as_ref().map(|a| a.ts)
             };
             state.logs.pending_anchor = anchor;
-            // New fetch scope — bump the generation so any in-flight fetch under
-            // the old filter is discarded when it lands (keeps `e` deterministic).
-            state.logs.generation = state.logs.generation.wrapping_add(1);
-            if let Some(id) = state.selected_resource().map(|r| r.id.clone()) {
-                state.logs.by_resource.remove(&id);
-            }
-            state.logs.scroll = 0;
-            state.logs.view_top.set(0);
-            state.logs.visual_anchor = None;
-            state.logs.error_hunt = false;
+            begin_rescope(state);
             true
         }
         Action::ToggleHideHealth => {
             // Same refetch dance as errors-only, minus the context jump: keep
-            // the selected line if it survives the new filter, invalidate the
-            // buffer, and let `after_action` force the fresh fetch.
+            // the selected line if it survives the new filter and let
+            // `after_action` force the fresh fetch.
             let anchor = state.selected_log_line().map(|l| LineAnchor::of(&l));
             state.logs.hide_health = !state.logs.hide_health;
             state.logs.pending_anchor = anchor;
-            state.logs.generation = state.logs.generation.wrapping_add(1);
-            if let Some(id) = state.selected_resource().map(|r| r.id.clone()) {
-                state.logs.by_resource.remove(&id);
-            }
-            state.logs.scroll = 0;
-            state.logs.view_top.set(0);
-            state.logs.visual_anchor = None;
-            state.logs.error_hunt = false;
+            begin_rescope(state);
             true
         }
         // Source cycling, bound to Tab / Shift+Tab in this view.
@@ -1312,11 +1354,46 @@ pub fn live_tail_active(state: &AppState) -> bool {
             .is_some_and(|r| r.kind == ResourceKind::ContainerApp)
 }
 
+/// Apply or clear the server-side text filter: a new fetch scope, so the
+/// event loop is asked to refetch (it honours `refetch_requested` past the
+/// loading debounce). The local search input is left alone — after a server
+/// search it still highlights and `n`/`N` still step through the rows that
+/// came back.
+fn set_server_query(state: &mut AppState, query: Option<String>) {
+    state.logs.server_query = query;
+    state.logs.refetch_requested = true;
+    state.logs.context_around = None;
+    state.logs.pending_anchor = None;
+    begin_rescope(state);
+}
+
+/// The fetch scope just changed (filter toggle, window, server search): the
+/// caller's `after_action` launches the fetch for it. Orphan anything still
+/// in flight, but keep the rows already on screen — marked stale — until the
+/// new page lands, instead of blanking the table to "Loading logs…" for the
+/// length of a round-trip. The cursor stays where it is meanwhile; the
+/// landing page re-homes it (pending anchor, else the top).
+fn begin_rescope(state: &mut AppState) {
+    state.logs.generation = state.logs.generation.wrapping_add(1);
+    let has_rows = state
+        .selected_resource()
+        .and_then(|r| state.logs.by_resource.get(&r.id))
+        .is_some_and(|lines| !lines.is_empty());
+    state.logs.stale = has_rows;
+    if !has_rows {
+        state.logs.scroll = 0;
+        state.logs.view_top.set(0);
+    }
+    state.logs.visual_anchor = None;
+    state.logs.error_hunt = false;
+}
+
 /// Invalidate `id`'s buffer for a change of feed (live ↔ historical): bump
 /// the generation so in-flight results are dropped, and reset everything
 /// that indexes into the old rows.
 pub fn reset_buffer_scope(state: &mut AppState, id: &str) {
     state.logs.generation = state.logs.generation.wrapping_add(1);
+    state.logs.stale = false;
     state.logs.by_resource.remove(id);
     state.logs.more_available.remove(id);
     state.logs.last_error = None;
@@ -1616,15 +1693,7 @@ fn set_window(state: &mut AppState, range: TimeRange) -> bool {
     // range means the user wants the normal trailing window again.
     state.logs.context_around = None;
     state.logs.pending_anchor = None;
-    // New fetch scope — invalidate any in-flight fetch from the old window.
-    state.logs.generation = state.logs.generation.wrapping_add(1);
-    if let Some(id) = state.selected_resource().map(|r| r.id.clone()) {
-        state.logs.by_resource.remove(&id);
-    }
-    state.logs.scroll = 0;
-    state.logs.view_top.set(0);
-    state.logs.visual_anchor = None;
-    state.logs.error_hunt = false;
+    begin_rescope(state);
     true
 }
 
@@ -1975,11 +2044,12 @@ mod tests {
 
         assert!(handle(Action::ToggleErrorsOnly, &mut state));
 
-        // Filter is off, the buffer was dropped for a refetch, the generation
-        // advanced (so a stale in-flight page is discarded), and a context window
-        // + anchor were armed around the selected error.
+        // Filter is off, the rows stay up (marked stale) while the refetch
+        // runs, the generation advanced (so a stale in-flight page is
+        // discarded), and a context window + anchor were armed around the
+        // selected error.
         assert!(!state.logs.errors_only);
-        assert!(!state.logs.by_resource.contains_key(&id));
+        assert!(state.logs.by_resource.contains_key(&id) && state.logs.stale);
         assert_eq!(state.logs.generation, gen0 + 1);
         assert_eq!(state.logs.context_around, Some(err.ts));
         assert_eq!(
@@ -2222,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_errors_only_clears_cache() {
+    fn toggle_errors_only_keeps_rows_up_as_stale() {
         let mut state = fixture(ResourceKind::FunctionApp);
         state
             .logs
@@ -2230,11 +2300,38 @@ mod tests {
             .insert("/r/one".into(), vec![line(1, LogLevel::Info, "x", "y")]);
         assert!(handle(Action::ToggleErrorsOnly, &mut state));
         assert!(state.logs.errors_only);
-        assert!(!state.logs.by_resource.contains_key("/r/one"));
+        // Not blanked: the previous rows are shown until the new page lands.
+        assert_eq!(state.logs.by_resource["/r/one"].len(), 1);
+        assert!(state.logs.stale);
+
+        // `e` again (back to the original scope) while that fetch is still in
+        // flight: still nothing blanks, and the header says what is shown.
+        state.logs.loading = true;
+        assert!(handle(Action::ToggleErrorsOnly, &mut state));
+        assert!(!state.logs.errors_only);
+        assert!(state.logs.stale);
+        let theme = Theme::catppuccin_mocha();
+        let mut term = Terminal::new(TestBackend::new(160, 12)).unwrap();
+        term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
+        let s = format!("{:?}", term.backend().buffer());
+        assert!(
+            s.contains("updating… showing previous rows"),
+            "chip missing: {s}"
+        );
+        assert!(!s.contains("Loading logs"), "table must not blank");
     }
 
     #[test]
-    fn toggle_hide_health_clears_cache_and_bumps_generation() {
+    fn rescope_with_nothing_on_screen_is_a_plain_load() {
+        let mut state = fixture(ResourceKind::FunctionApp);
+        state.logs.scroll = 7;
+        assert!(handle(Action::ToggleErrorsOnly, &mut state));
+        assert!(!state.logs.stale, "no rows to keep, nothing is stale");
+        assert_eq!(state.logs.scroll, 0);
+    }
+
+    #[test]
+    fn toggle_hide_health_keeps_rows_and_bumps_generation() {
         let mut state = fixture(ResourceKind::FunctionApp);
         state
             .logs
@@ -2243,7 +2340,7 @@ mod tests {
         let generation = state.logs.generation;
         assert!(handle(Action::ToggleHideHealth, &mut state));
         assert!(state.logs.hide_health);
-        assert!(!state.logs.by_resource.contains_key("/r/one"));
+        assert!(state.logs.by_resource.contains_key("/r/one") && state.logs.stale);
         assert_ne!(state.logs.generation, generation);
         // Second press turns it back off (still refetching).
         assert!(handle(Action::ToggleHideHealth, &mut state));
@@ -2876,5 +2973,87 @@ mod tests {
             ["http-auth", "reports", "worker"],
             "memo must be recomputed once the buffer grows"
         );
+    }
+
+    #[test]
+    fn ctrl_s_promotes_the_query_to_a_server_filter_and_esc_undoes_it() {
+        let mut state = fixture(ResourceKind::FunctionApp);
+        let id = state.resources[0].id.clone();
+        state
+            .logs
+            .by_resource
+            .insert(id.clone(), vec![line(1, LogLevel::Info, "app", "hello")]);
+        let generation = state.logs.generation;
+
+        // Enter stays local: no refetch, buffer untouched.
+        handle(Action::StartSearch, &mut state);
+        state.logs.search_input = tui_input::Input::default().with_value("timeout".into());
+        assert!(handle(Action::OpenSelected, &mut state));
+        assert!(state.logs.server_query.is_none());
+        assert!(!state.logs.refetch_requested);
+        assert!(state.logs.by_resource.contains_key(&id));
+
+        // Ctrl-s on the committed query: new fetch scope.
+        assert!(handle(Action::ServerSearch, &mut state));
+        assert_eq!(state.logs.server_query.as_deref(), Some("timeout"));
+        assert!(state.logs.refetch_requested);
+        assert!(
+            state.logs.by_resource.contains_key(&id) && state.logs.stale,
+            "old rows stay up until the filtered page lands"
+        );
+        assert_ne!(state.logs.generation, generation, "stale fetches orphaned");
+        assert_eq!(
+            state.logs.search_input.value(),
+            "timeout",
+            "still highlights"
+        );
+
+        // Pressing it again for the same text does not relaunch the query.
+        state.logs.refetch_requested = false;
+        assert!(handle(Action::ServerSearch, &mut state));
+        assert!(!state.logs.refetch_requested);
+
+        // Esc clears the filter (and refetches) before leaving the view.
+        assert!(handle(Action::Back, &mut state));
+        assert!(state.logs.server_query.is_none());
+        assert!(state.logs.refetch_requested);
+        assert!(!handle(Action::Back, &mut state), "next Esc leaves");
+    }
+
+    #[test]
+    fn ctrl_s_commits_straight_from_the_search_box_and_needs_a_query() {
+        let mut state = fixture(ResourceKind::FunctionApp);
+        handle(Action::StartSearch, &mut state);
+        // Empty box: nothing is launched.
+        assert!(handle(Action::ServerSearch, &mut state));
+        assert!(state.logs.server_query.is_none());
+        assert!(!state.logs.refetch_requested);
+
+        handle(Action::StartSearch, &mut state);
+        state.logs.search_input = tui_input::Input::default().with_value("  boom ".into());
+        assert!(handle(Action::ServerSearch, &mut state));
+        assert!(!state.logs.search_active, "box closes");
+        assert_eq!(state.logs.server_query.as_deref(), Some("boom"));
+
+        // Shown loudly while active.
+        let theme = Theme::catppuccin_mocha();
+        let mut term = Terminal::new(TestBackend::new(160, 12)).unwrap();
+        term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
+        let s = format!("{:?}", term.backend().buffer());
+        assert!(s.contains("server filter: \"boom\""), "chip missing");
+    }
+
+    #[test]
+    fn reopening_logs_drops_a_server_filter_with_its_filtered_rows() {
+        let mut state = fixture(ResourceKind::FunctionApp);
+        let id = state.resources[0].id.clone();
+        state.logs.server_query = Some("x".into());
+        state
+            .logs
+            .by_resource
+            .insert(id.clone(), vec![line(1, LogLevel::Info, "app", "x")]);
+        state.logs.reset_view_filters();
+        assert!(state.logs.server_query.is_none());
+        assert!(!state.logs.by_resource.contains_key(&id));
     }
 }

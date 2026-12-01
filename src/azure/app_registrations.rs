@@ -16,8 +16,6 @@
 //!   so a failure degrades to "activity unavailable" instead of failing the
 //!   whole list.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 
@@ -73,6 +71,9 @@ pub struct AppRegistrationList {
 /// applied here — rows come back sorted by display name; the view owns
 /// ordering. Follows `@odata.nextLink` until exhausted (or [`MAX_APPS`]).
 pub async fn list_app_registrations(auth: &AzureAuth) -> anyhow::Result<AppRegistrationList> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::app_registrations());
+    }
     let client = GraphClient::new(auth.clone())?;
 
     let select =

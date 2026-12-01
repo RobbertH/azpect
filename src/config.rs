@@ -67,6 +67,13 @@ pub struct Config {
     /// azpect never speaks TDS to a database.
     #[serde(default = "default_sql_live_queries")]
     pub sql_live_queries: bool,
+
+    /// Show 1-based line numbers in a left gutter on every list, table and
+    /// text view. Off by default; flip at runtime with `:set number` /
+    /// `:set nonumber` / `:set number!` (the choice is saved on exit). `:N`
+    /// jumps to line N whether or not the numbers are shown.
+    #[serde(default)]
+    pub line_numbers: bool,
 }
 
 fn default_theme() -> String {
@@ -92,6 +99,7 @@ impl Default for Config {
             theme: default_theme(),
             refresh_secs: default_refresh_secs(),
             sql_live_queries: default_sql_live_queries(),
+            line_numbers: false,
         }
     }
 }

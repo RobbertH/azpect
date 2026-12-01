@@ -2,12 +2,10 @@
 //! the run and opens its action breakdown ([`View::LogicAppRunDetail`]); `t`
 //! opens the trigger firing history ([`View::LogicAppTriggerHistory`]).
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use crate::azure::logic_apps::WorkflowRun;
@@ -17,7 +15,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter actions  t trigger history  Esc back  r refresh  y yank run id  o portal  ? help";
-const HALF_PAGE: usize = 10;
 
 /// Style a Logic Apps status word (shared by the runs / trigger-history /
 /// actions tables so the color vocabulary stays identical).
@@ -77,11 +74,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(" run history ");
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no logic app selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no logic app selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -102,12 +95,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[0]);
 
     if let Some(err) = state.logic_apps.runs_error.get(&workflow.id) {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, inner);
+        super::error_body(frame, inner, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -115,25 +103,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.logic_apps.runs_pending.contains(&workflow.id);
     match runs {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading run history …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading run history …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load run history.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load run history.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no runs in the retained history.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "no runs in the retained history.", theme);
         }
         Some(rows) => {
             let widths = [
@@ -188,11 +164,7 @@ fn build_row<'a>(run: &'a WorkflowRun, theme: &Theme) -> Row<'a> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// The run currently under the cursor, if any.
@@ -216,37 +188,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .unwrap_or(0);
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.logic_apps.runs_cursor = (state.logic_apps.runs_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.logic_apps.runs_cursor = state.logic_apps.runs_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.logic_apps.runs_cursor =
-                    (state.logic_apps.runs_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.logic_apps.runs_cursor = state.logic_apps.runs_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.logic_apps.runs_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.logic_apps.runs_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.logic_apps.runs_cursor, len) => true,
         Action::OpenSelected => {
             if let Some(run) = selected_run(state) {
                 state.logic_apps.selected_run = Some(run);

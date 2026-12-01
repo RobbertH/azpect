@@ -23,14 +23,12 @@
 //! returns, so the UI blocks editing those and this module refuses to convert a
 //! `secretRef` entry into a literal.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH};
 use reqwest::StatusCode;
 
 use crate::azure::auth::{AzureAuth, SCOPE_ARM};
-use crate::azure::client::ARM_BASE;
+use crate::azure::client::{truncate_error_body, ARM_BASE};
 use crate::azure::cosmos::{build_http, send_with_retry};
 
 /// Microsoft.App API version used for the read + write. Matches the overview
@@ -150,21 +148,6 @@ pub async fn update(
 pub(crate) fn strip_revision_suffix(template: &mut serde_json::Value) {
     if let Some(obj) = template.as_object_mut() {
         obj.remove("revisionSuffix");
-    }
-}
-
-/// Cap an error response body for inclusion in the error message — same limit
-/// as `client.rs`'s excerpting.
-fn truncate_error_body(s: &str) -> String {
-    const LIMIT: usize = 1024;
-    if s.len() <= LIMIT {
-        s.to_string()
-    } else {
-        let mut end = LIMIT;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
     }
 }
 

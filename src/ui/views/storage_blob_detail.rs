@@ -10,8 +10,6 @@
 //! preview is bounded at 64 KB by the backend caller — the view itself just
 //! renders whatever it gets.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -20,7 +18,6 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::azure::storage::{BlobMetadata, BlobPreview, BlobPreviewBody};
-use crate::ui::events::Action;
 use crate::ui::state::{AppState, StorageCache};
 use crate::ui::theme::Theme;
 
@@ -44,11 +41,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         state.storage.selected_container.as_deref(),
         state.storage.selected_blob.as_deref(),
     ) else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no blob selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no blob selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -68,18 +61,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.storage.blob_preview_pending.contains(&key);
     match state.storage.blob_preview.get(&key) {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading blob preview …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading blob preview …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load blob preview.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load blob preview.", theme);
         }
         Some(preview) => render_preview(frame, inner, preview, state, theme),
     }
@@ -115,10 +100,13 @@ fn render_preview(
                 .lines()
                 .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(theme.fg))))
                 .collect();
-            state
-                .storage
-                .blob_preview_pager
-                .render(frame, parts[1], &body_lines, theme);
+            state.storage.blob_preview_pager.render(
+                frame,
+                parts[1],
+                &body_lines,
+                state.config.line_numbers,
+                theme,
+            );
         }
         BlobPreviewBody::Binary { reason } => {
             let p = Paragraph::new(Line::from(Span::styled(
@@ -165,11 +153,12 @@ fn kv(key: &str, value: &str, theme: &Theme) -> Line<'static> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
+    super::muted_line(
+        frame,
+        area,
         format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+        theme,
+    );
 }
 
 fn format_last_modified(dt: Option<&DateTime<Utc>>) -> String {
@@ -192,12 +181,6 @@ fn human_bytes(n: u64) -> String {
     } else {
         format!("{n} B")
     }
-}
-
-/// Movement, search, selection and yank all live in the shared pager (see
-/// `AppState::active_pager`); the view has no keys of its own.
-pub fn handle(action: Action, state: &mut AppState) -> bool {
-    false
 }
 
 /// Plain-text yank payload for the displayed blob: the metadata as `key:
@@ -243,6 +226,7 @@ mod tests {
     use super::*;
     use crate::azure::storage::{BlobMetadata, BlobPreview, BlobPreviewBody, StorageAccount};
     use crate::config::Config;
+    use crate::ui::events::Action;
     use crate::ui::state::View;
     use chrono::{TimeZone, Utc};
     use ratatui::backend::TestBackend;

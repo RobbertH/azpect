@@ -2,22 +2,19 @@
 //! Pressing Enter on a row opens the operation's policy XML in
 //! [`super::apim_policy`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::edge_scroll;
+use super::{edge_scroll, truncate_ellipsis};
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter policy  / filter  y yank  o portal  Esc back  r refresh  ? help";
-const HALF_PAGE: usize = 10;
 
 const METHOD_COL_WIDTH: usize = 7;
 const URL_COL_WIDTH: usize = 40;
@@ -111,33 +108,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(api_id) = api_id else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no API selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no API selected.", theme);
         render_footer(frame, chunks[2], theme);
         return;
     };
 
     if let Some(err) = state.apim.operations_error.get(api_id) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, inner);
+        super::error_body(frame, inner, err, theme);
         render_footer(frame, chunks[2], theme);
         return;
     }
@@ -147,34 +128,25 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let filtered = state.apim.filtered_operations(api_id);
     match ops {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading operations …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading operations …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load operations.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load operations.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no operations defined on this API.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "no operations defined on this API.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                inner,
                 "no operations match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+                theme,
+            );
         }
         Some(_) => {
+            let (gutter, inner) =
+                crate::ui::rows::split_gutter(inner, filtered.len(), state.config.line_numbers);
             // Reserve the top row of the body for the column-header line.
             let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
             frame.render_widget(Paragraph::new(column_header(theme)), parts[0]);
@@ -213,12 +185,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     let method = format!("{:<w$}", op.method, w = METHOD_COL_WIDTH);
                     let url = format!(
                         "{:<w$}",
-                        truncate_right(&op.url_template, URL_COL_WIDTH),
+                        truncate_ellipsis(&op.url_template, URL_COL_WIDTH),
                         w = URL_COL_WIDTH
                     );
                     let name = format!(
                         "{:<w$}",
-                        truncate_right(&op.display_name, name_width),
+                        truncate_ellipsis(&op.display_name, name_width),
                         w = name_width
                     );
                     let method_color = color_for_method(&op.method, theme);
@@ -243,6 +215,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), rows_area);
+            crate::ui::rows::number_rows(
+                frame,
+                gutter,
+                rows_area,
+                scroll,
+                (cursor, filtered.len()),
+                theme,
+            );
         }
     }
 
@@ -309,11 +289,7 @@ fn service_url_for(state: &AppState, api_id: &str) -> Option<String> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -324,41 +300,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // the end of what's rendered. Mirrors `apim_apis::handle`.
     let len = state.apim.filtered_operations(&api_id).len();
 
-    // While the filter input has focus, swallow most actions but let the
-    // dispatcher's filter-forwarding gate push raw chars into the buffer.
-    // Esc cancels (deactivates AND clears); Enter commits (deactivates, keeps
-    // the value). Down hands focus back to the filtered list.
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.apim.operations_filter_active || !state.apim.operations_filter.value().is_empty())
-    {
-        state.apim.operations_filter_active = false;
-        state.apim.operations_filter.reset();
-        state.apim.operations_cursor = 0;
-        return true;
-    }
-
-    if state.apim.operations_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.apim.operations_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.apim.operations_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.apim.operations_filter,
+        &mut state.apim.operations_filter_active,
+        &mut state.apim.operations_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
@@ -368,37 +316,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             state.apim.operations_filter_active = true;
             true
         }
-        Action::MoveDown => {
-            if len > 0 {
-                state.apim.operations_cursor = (state.apim.operations_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.apim.operations_cursor = state.apim.operations_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.apim.operations_cursor =
-                    (state.apim.operations_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.apim.operations_cursor = state.apim.operations_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.apim.operations_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.apim.operations_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.apim.operations_cursor, len) => true,
         Action::OpenSelected => {
             // Resolve via the filtered slice so the cursor's row matches what
             // the user actually sees on screen.
@@ -416,19 +334,6 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
         _ => false,
     }
-}
-
-fn truncate_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    if max <= 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

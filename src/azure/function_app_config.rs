@@ -12,8 +12,6 @@
 //! Windows) have no container image; those yield `None` and the column stays
 //! blank.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 
 use crate::azure::auth::AzureAuth;

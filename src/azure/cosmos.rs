@@ -42,14 +42,12 @@
 //!   next page (via the returned `x-ms-continuation`) when the user scrolls
 //!   near the bottom of what's loaded.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 
 use crate::azure::auth::{AzureAuth, SCOPE_COSMOS};
-use crate::azure::client::ArmClient;
+use crate::azure::client::{percent_encode, truncate_error_body, ArmClient};
 
 /// One Cosmos DB account discovered via Resource Graph. Always SQL/Core API
 /// after the post-KQL capability filter.
@@ -169,6 +167,9 @@ pub async fn list_accounts(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<CosmosAccount>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::cosmos_accounts(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -208,6 +209,9 @@ pub async fn list_databases(
     auth: &AzureAuth,
     account: &CosmosAccount,
 ) -> anyhow::Result<Vec<CosmosDatabase>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::cosmos_databases(account));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{}/sqlDatabases", account.id);
     let resp = client
@@ -223,12 +227,15 @@ pub async fn list_containers(
     account: &CosmosAccount,
     db_name: &str,
 ) -> anyhow::Result<Vec<CosmosContainer>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::cosmos_containers(account, db_name));
+    }
     let client = ArmClient::new(auth.clone())?;
     // Database ids allow spaces / `%`, which would corrupt the ARM path.
     let path = format!(
         "{}/sqlDatabases/{}/containers",
         account.id,
-        encode_path_segment(db_name)
+        percent_encode(db_name)
     );
     let resp = client
         .get(&path, &[("api-version", COSMOS_API_VERSION)])
@@ -248,6 +255,9 @@ pub async fn query_items(
     coll_name: &str,
     continuation: Option<&str>,
 ) -> anyhow::Result<CosmosItemPreview> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::cosmos_items(coll_name, continuation));
+    }
     /// Cross-partition queries can return empty pages that still carry a
     /// continuation (a partition range with nothing to give). Skip past a
     /// bounded number of those so the caller always gets rows or the end.
@@ -361,6 +371,9 @@ pub async fn count_items(
     db_name: &str,
     coll_name: &str,
 ) -> anyhow::Result<u64> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::cosmos_item_count(coll_name));
+    }
     let endpoint = account.document_endpoint_or_default();
     let host = endpoint_host(&endpoint).unwrap_or_else(|| account.name.clone());
     let url = container_url(&endpoint, db_name, coll_name);
@@ -557,19 +570,6 @@ fn retry_after_ms(headers: &HeaderMap) -> Option<u64> {
         .map(|secs| secs * 1_000)
 }
 
-fn truncate_error_body(s: &str) -> String {
-    const LIMIT: usize = 1024;
-    if s.len() <= LIMIT {
-        s.to_string()
-    } else {
-        let mut end = LIMIT;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
-}
-
 /// Format `Utc::now()` as an RFC 1123 datestamp (`Sun, 06 Sep 2009 17:39:00
 /// GMT`). Cosmos rejects non-GMT dates and dates outside ±15 minutes of server
 /// time.
@@ -580,14 +580,14 @@ fn rfc1123_now() -> String {
 /// Build the items-query URL by stripping trailing `/` from the endpoint
 /// (Resource Graph reports `documentEndpoint` with a trailing slash) and
 /// joining with `/dbs/{db}/colls/{coll}/docs`. The db/container ids are
-/// percent-encoded — see [`encode_path_segment`]. Factored out for unit
+/// percent-encoded — see [`percent_encode`]. Factored out for unit
 /// testing.
 pub(crate) fn items_url(endpoint: &str, db: &str, coll: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
     format!(
         "{trimmed}/dbs/{}/colls/{}/docs",
-        encode_path_segment(db),
-        encode_path_segment(coll)
+        percent_encode(db),
+        percent_encode(coll)
     )
 }
 
@@ -597,28 +597,9 @@ pub(crate) fn container_url(endpoint: &str, db: &str, coll: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
     format!(
         "{trimmed}/dbs/{}/colls/{}",
-        encode_path_segment(db),
-        encode_path_segment(coll)
+        percent_encode(db),
+        percent_encode(coll)
     )
-}
-
-/// Percent-encode one URL path segment. Cosmos database/container ids allow
-/// nearly any character (spaces, `%`, unicode), so interpolating them raw
-/// produces wrong or unparseable URLs. Mirrors `storage.rs`'s
-/// `encode_blob_path` (duplicated by design — the modules stay self-contained)
-/// except `/` is NOT preserved: these are single segments, and a literal `/`
-/// in an id must not create an extra path level.
-pub(crate) fn encode_path_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        let ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if ok {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Pull the host out of an endpoint URL for error classification (so the
@@ -1132,12 +1113,12 @@ mod tests {
 
     #[test]
     fn encode_path_segment_keeps_unreserved_and_encodes_the_rest() {
-        assert_eq!(encode_path_segment("plain-id_0.9~"), "plain-id_0.9~");
-        assert_eq!(encode_path_segment("a b"), "a%20b");
-        assert_eq!(encode_path_segment("50%"), "50%25");
-        // Unlike storage's encode_blob_path, `/` is a single-segment breaker
+        assert_eq!(percent_encode("plain-id_0.9~"), "plain-id_0.9~");
+        assert_eq!(percent_encode("a b"), "a%20b");
+        assert_eq!(percent_encode("50%"), "50%25");
+        // Unlike `percent_encode_path`, `/` is a single-segment breaker
         // here and must be encoded.
-        assert_eq!(encode_path_segment("a/b"), "a%2Fb");
+        assert_eq!(percent_encode("a/b"), "a%2Fb");
     }
 
     #[test]
@@ -1202,13 +1183,5 @@ mod tests {
         assert!(s.ends_with(" GMT"), "expected RFC1123 GMT suffix: {s}");
         // Shape: "Sun, 06 Sep 2009 17:39:00 GMT" → 29 chars
         assert_eq!(s.len(), 29, "expected 29-char RFC1123 string, got: {s}");
-    }
-
-    #[test]
-    fn truncate_error_body_bounds_oversized_strings() {
-        let big = "x".repeat(5_000);
-        let out = truncate_error_body(&big);
-        assert!(out.ends_with('…'));
-        assert!(out.chars().count() <= 1_025);
     }
 }

@@ -9,8 +9,6 @@
 //! The detail view masks *all* values by default regardless; `is_secret` only
 //! influences how a revealed entry is annotated.
 
-#![allow(dead_code)]
-
 /// One environment variable / app setting, normalized for display.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnvVar {

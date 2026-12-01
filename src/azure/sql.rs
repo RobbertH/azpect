@@ -31,8 +31,6 @@
 //!   universal. Both degrade gracefully via the per-metric `missing` map.
 //! - **Read-only**: discovery + metrics only. No scale / pause / DDL codepaths.
 
-#![allow(dead_code, unused_variables)]
-
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context};
@@ -135,6 +133,9 @@ pub async fn list_sql_resources(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<SqlResource>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sql_resources(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -178,6 +179,9 @@ pub async fn fetch_metrics(
     resource_id: &str,
     range: TimeRange,
 ) -> anyhow::Result<MetricsResult> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::sql_metrics(resource_id, range));
+    }
     let client = ArmClient::new(auth.clone())?;
     let timespan = range.timespan();
     let interval = range.interval().to_string();

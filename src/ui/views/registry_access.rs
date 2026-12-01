@@ -12,11 +12,9 @@
 //!   `Push`, …) through the operations present in the fetched page.
 //!
 //! Window, exclude-me, and repository scope are *query* parameters: changing
-//! them drops the buffer and refetches (guarded by `access_generation`).
+//! them drops the buffer and refetches (guarded by `AccessLog::generation`).
 //! GUID-shaped identities render under their Graph-resolved display name
 //! once `state.principals` has it (same best-effort flow as SQL audit).
-
-#![allow(dead_code, unused_variables)]
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -24,7 +22,6 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
-use crate::azure::key_vault_logs::AccessWindow;
 use crate::azure::registry_logs::{AccessEvent, CallerKind};
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, View};
@@ -34,16 +31,14 @@ use super::detail::format_count;
 use super::metric_chart::{render_chart_row, render_time_axis_minutes};
 use super::sql_audit::display_principal;
 
-const HALF_PAGE: usize = 10;
-
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let visible = state.registry.visible_access_events();
+    let visible = state.registry.access.visible();
 
     let mut title_spans: Vec<Span> =
         vec![Span::styled(" access log ", Style::default().fg(theme.fg))];
-    if let Some(total) = state.registry.access_events.as_ref().map(|e| e.len()) {
+    if let Some(total) = state.registry.access.events.as_ref().map(|e| e.len()) {
         let shown = visible.len();
         let count = if shown != total {
             format!("· {shown} of {total} rows ")
@@ -53,36 +48,37 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         title_spans.push(Span::styled(count, Style::default().fg(theme.muted)));
     }
     title_spans.push(Span::styled(
-        format!("· {} ", state.registry.access_window.label()),
+        format!("· {} ", state.registry.access.window.label()),
         Style::default().fg(theme.fg),
     ));
-    if state.registry.access_loading_more {
+    if state.registry.access.loading_more {
         title_spans.push(Span::styled(
             "· loading older… ",
             Style::default().fg(theme.muted),
         ));
-    } else if state.registry.access_truncated {
+    } else if state.registry.access.truncated {
         title_spans.push(Span::styled(
             "· scroll past bottom for older rows ",
             Style::default().fg(theme.degraded),
         ));
     }
-    if let Some(repo) = state.registry.access_scope.as_deref() {
+    if let Some(repo) = state.registry.access.scope.as_deref() {
         title_spans.push(Span::styled(
             format!("· {repo} ✓ "),
             Style::default().fg(theme.accent),
         ));
     }
-    if let Some(op) = state.registry.access_operation.as_deref() {
+    if let Some(op) = state.registry.access.operation.as_deref() {
         title_spans.push(Span::styled(
             format!("· op: {op} "),
             Style::default().fg(theme.accent),
         ));
     }
-    if state.registry.access_exclude_self {
+    if state.registry.access.exclude_self {
         let who = state
             .registry
-            .access_hidden
+            .access
+            .hidden
             .as_ref()
             .map(|h| h.label())
             .unwrap_or_else(|| "you".to_string());
@@ -91,7 +87,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.accent),
         ));
     }
-    if state.registry.access_pending && state.registry.access_events.is_some() {
+    if state.registry.access.pending && state.registry.access.events.is_some() {
         title_spans.push(Span::styled(
             "· refreshing… ",
             Style::default().fg(theme.muted),
@@ -106,7 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[0]);
 
     // Custom-window entry row, shown only while `t` has focus.
-    let (input_area, body_area) = if state.registry.access_window_input_active {
+    let (input_area, body_area) = if state.registry.access.window_input_active {
         let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
         (Some(parts[0]), parts[1])
     } else {
@@ -116,7 +112,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         let p = Paragraph::new(Line::from(vec![
             Span::styled("window> ", Style::default().fg(theme.accent)),
             Span::styled(
-                state.registry.access_window_input.value(),
+                state.registry.access.window_input.value(),
                 Style::default().fg(theme.fg),
             ),
             Span::styled("█", Style::default().fg(theme.accent)),
@@ -141,7 +137,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         body_area
     };
 
-    if let Some(err) = state.registry.access_error.as_ref() {
+    if let Some(err) = state.registry.access.error.as_ref() {
         let mut lines = vec![Line::from(Span::styled(
             format!("error: {err}"),
             Style::default().fg(theme.critical),
@@ -159,20 +155,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         return;
     }
 
-    match state.registry.access_events.as_ref() {
-        None if state.registry.access_pending => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading access log…",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+    match state.registry.access.events.as_ref() {
+        None if state.registry.access.pending => {
+            super::muted_line(frame, body_area, "loading access log…", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load the access log.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load the access log.", theme);
         }
         Some(rows) if rows.is_empty() => {
             // Zero rows is ambiguous: nothing happened, or nothing is being
@@ -181,7 +169,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             // repository, and a registry-wide one can be any of several
             // config gaps. List them so nobody walks away thinking either
             // "nobody pulls" or "logging is off" when the truth is elsewhere.
-            let lines = match state.registry.access_scope.as_deref() {
+            let lines = match state.registry.access.scope.as_deref() {
                 Some(repo) => repo_empty_lines(state, repo, theme),
                 None => registry_empty_lines(state, theme),
             };
@@ -189,11 +177,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(p, body_area);
         }
         Some(_) if visible.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no rows match the current operation filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let caller_w = visible
@@ -222,7 +211,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                         .fg(theme.muted)
                         .add_modifier(Modifier::BOLD),
                 );
-            let cursor = state.registry.access_cursor.min(visible.len() - 1);
+            let cursor = state.registry.access.cursor.min(visible.len() - 1);
             let body_rows: Vec<Row> = visible.iter().map(|e| build_row(state, e, theme)).collect();
             let table = Table::new(body_rows, widths)
                 .header(header_row)
@@ -236,7 +225,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 crate::ui::rows::Rows {
                     cursor,
                     len: visible.len(),
-                    view_top: &state.registry.access_view_top,
+                    view_top: &state.registry.access.view_top,
                 },
                 state,
                 theme,
@@ -264,7 +253,7 @@ fn render_activity_charts(frame: &mut Frame, area: Rect, state: &AppState, theme
         Constraint::Length(1),
     ])
     .split(area);
-    let scope_note = if state.registry.access_scope.is_some() {
+    let scope_note = if state.registry.access.scope.is_some() {
         " · whole registry"
     } else {
         ""
@@ -302,7 +291,7 @@ fn render_activity_charts(frame: &mut Frame, area: Rect, state: &AppState, theme
     render_time_axis_minutes(
         frame,
         rows[2],
-        state.registry.access_window.duration().num_minutes(),
+        state.registry.access.window.duration().num_minutes(),
         theme,
     );
 }
@@ -442,7 +431,7 @@ fn build_row<'a>(state: &AppState, event: &'a AccessEvent, theme: &Theme) -> Row
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let current = state.registry.access_window.label();
+    let current = state.registry.access.window.label();
     let mut segments = vec![("j/k move".to_string(), false)];
     segments.extend(super::window_rung_segments(
         &current,
@@ -462,74 +451,15 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     frame.render_widget(Paragraph::new(super::footer_line(theme, &segments)), area);
 }
 
-/// Drop the fetched page and bump the generation — the query scope changed
-/// (window / exclude-me). The caller's `after_action` hook spawns the refetch.
-fn invalidate_fetch(state: &mut AppState) {
-    state.registry.access_events = None;
-    state.registry.access_error = None;
-    state.registry.access_hidden = None;
-    state.registry.access_truncated = false;
-    state.registry.access_loading_more = false;
-    state.registry.access_fetch_older = false;
-    state.registry.access_cursor = 0;
-    state.registry.access_view_top.set(0);
-    state.registry.access_operation = None;
-    state.registry.access_generation = state.registry.access_generation.wrapping_add(1);
-}
-
-/// Ask for the page older than the loaded buffer, if the window has more and
-/// no fetch is already running.
-fn request_older_page(state: &mut AppState) {
-    let c = &mut state.registry;
-    if c.access_truncated
-        && !c.access_loading_more
-        && !c.access_pending
-        && c.access_events.is_some()
-    {
-        c.access_fetch_older = true;
-    }
-}
-
-fn set_window(state: &mut AppState, window: AccessWindow) -> bool {
-    if state.registry.access_window == window {
-        return true;
-    }
-    state.registry.access_window = window;
-    invalidate_fetch(state);
-    true
-}
-
-/// Cycle the client-side operation filter: all → op₁ → op₂ → … → all, in the
-/// sorted order of operations present in the fetched page.
-fn cycle_operation(state: &mut AppState, direction: i32) {
-    let ops = state.registry.access_operations();
-    if ops.is_empty() {
-        return;
-    }
-    let all = ops.len() as i32;
-    let next = match state.registry.access_operation.as_deref() {
-        None => Some((all + direction).rem_euclid(all + 1)),
-        Some(current) => ops
-            .iter()
-            .position(|o| o == current)
-            .map(|i| (i as i32 + direction).rem_euclid(all + 1)),
-    };
-    state.registry.access_operation = match next {
-        Some(n) if n != all => Some(ops[n as usize].clone()),
-        _ => None,
-    };
-    state.registry.access_cursor = 0;
-    state.registry.access_view_top.set(0);
-}
-
 /// Yank text for the selected row: everything the table shows plus the raw
 /// identity and the full digest (the table shortens both).
 pub fn yank_text(state: &AppState) -> Option<String> {
-    let visible = state.registry.visible_access_events();
+    let visible = state.registry.access.visible();
     let event = visible.get(
         state
             .registry
-            .access_cursor
+            .access
+            .cursor
             .min(visible.len().checked_sub(1)?),
     )?;
     let mut parts = vec![
@@ -552,112 +482,13 @@ pub fn yank_text(state: &AppState) -> Option<String> {
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    // Custom-window input focus: raw keys flow into the input via app.rs;
-    // only Enter (apply) and Esc (cancel) land here as actions.
-    if state.registry.access_window_input_active {
-        match action {
-            Action::Back => {
-                state.registry.access_window_input_active = false;
-                state.registry.access_window_input.reset();
-                return true;
-            }
-            Action::OpenSelected => {
-                let raw = state.registry.access_window_input.value().to_string();
-                match AccessWindow::parse(&raw) {
-                    Some(window) => {
-                        state.registry.access_window_input_active = false;
-                        state.registry.access_window_input.reset();
-                        set_window(state, window);
-                    }
-                    None => {
-                        state
-                            .set_status(format!("can't parse \"{raw}\" — try 12h, 30d, 6m, or 1y"));
-                    }
-                }
-                return true;
-            }
-            _ => return false,
-        }
-    }
-
-    let len = state.registry.visible_access_events().len();
-    match action {
-        Action::MoveDown => {
-            if len > 0 {
-                // Already on the last row: ask for the older-than page
-                // (drained by `after_action` — handlers can't spawn).
-                if state.registry.access_cursor + 1 >= len {
-                    request_older_page(state);
-                }
-                state.registry.access_cursor = (state.registry.access_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.registry.access_cursor = state.registry.access_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                if state.registry.access_cursor + HALF_PAGE >= len {
-                    request_older_page(state);
-                }
-                state.registry.access_cursor =
-                    (state.registry.access_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.registry.access_cursor = state.registry.access_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.registry.access_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            state.registry.access_cursor = len.saturating_sub(1);
-            request_older_page(state);
-            true
-        }
-        Action::SetWindowHour => set_window(state, AccessWindow::Hour),
-        Action::SetWindowDay => set_window(state, AccessWindow::Day),
-        Action::SetWindowWeek => set_window(state, AccessWindow::Week),
-        Action::SetCustomWindow => {
-            state.registry.access_window_input.reset();
-            state.registry.access_window_input_active = true;
-            true
-        }
-        Action::ToggleExcludeSelf => {
-            state.registry.access_exclude_self = !state.registry.access_exclude_self;
-            invalidate_fetch(state);
-            true
-        }
-        Action::CycleSourceFilter => {
-            cycle_operation(state, 1);
-            true
-        }
-        Action::CycleSourceFilterBack => {
-            cycle_operation(state, -1);
-            true
-        }
-        Action::Back => {
-            // Return to wherever `l` was pressed: the repositories list when
-            // scoped to one repo, the registries list otherwise.
-            state.view = state
-                .registry
-                .access_return_view
-                .take()
-                .unwrap_or(View::Registries);
-            true
-        }
-        _ => false,
-    }
+    crate::ui::access_log::handle(action, state, |s| &mut s.registry.access, View::Registries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::azure::key_vault_logs::AccessWindow;
     use crate::config::Config;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -687,7 +518,7 @@ mod tests {
     fn fixture() -> AppState {
         let mut state = AppState::new(Config::default());
         state.view = View::RegistryAccessLogs;
-        state.registry.access_events = Some(vec![
+        state.registry.access.events = Some(vec![
             event(
                 1,
                 "Pull",
@@ -722,11 +553,11 @@ mod tests {
     #[test]
     fn window_keys_change_window_and_drop_buffer() {
         let mut state = fixture();
-        let gen0 = state.registry.access_generation;
+        let gen0 = state.registry.access.generation;
         assert!(handle(Action::SetWindowWeek, &mut state));
-        assert_eq!(state.registry.access_window, AccessWindow::Week);
-        assert!(state.registry.access_events.is_none());
-        assert_eq!(state.registry.access_generation, gen0 + 1);
+        assert_eq!(state.registry.access.window, AccessWindow::Week);
+        assert!(state.registry.access.events.is_none());
+        assert_eq!(state.registry.access.generation, gen0 + 1);
         // Same window again: no invalidation.
         let events = vec![event(
             1,
@@ -737,22 +568,22 @@ mod tests {
             "repo",
             None,
         )];
-        state.registry.access_events = Some(events);
+        state.registry.access.events = Some(events);
         assert!(handle(Action::SetWindowWeek, &mut state));
-        assert!(state.registry.access_events.is_some());
+        assert!(state.registry.access.events.is_some());
     }
 
     #[test]
     fn custom_window_input_parses_and_applies() {
         let mut state = fixture();
         assert!(handle(Action::SetCustomWindow, &mut state));
-        assert!(state.registry.access_window_input_active);
-        state.registry.access_window_input = "6m".into();
+        assert!(state.registry.access.window_input_active);
+        state.registry.access.window_input = "6m".into();
         assert!(handle(Action::OpenSelected, &mut state));
-        assert!(!state.registry.access_window_input_active);
-        assert_eq!(state.registry.access_window.label(), "6m");
+        assert!(!state.registry.access.window_input_active);
+        assert_eq!(state.registry.access.window.label(), "6m");
         assert!(
-            state.registry.access_events.is_none(),
+            state.registry.access.events.is_none(),
             "scope changed → refetch"
         );
     }
@@ -760,11 +591,11 @@ mod tests {
     #[test]
     fn exclude_self_toggle_invalidates_fetch() {
         let mut state = fixture();
-        let gen0 = state.registry.access_generation;
+        let gen0 = state.registry.access.generation;
         assert!(handle(Action::ToggleExcludeSelf, &mut state));
-        assert!(state.registry.access_exclude_self);
-        assert!(state.registry.access_events.is_none());
-        assert_eq!(state.registry.access_generation, gen0 + 1);
+        assert!(state.registry.access.exclude_self);
+        assert!(state.registry.access.events.is_none());
+        assert_eq!(state.registry.access.generation, gen0 + 1);
     }
 
     #[test]
@@ -772,20 +603,20 @@ mod tests {
         let mut state = fixture();
         // all → Pull → Push → all
         assert!(handle(Action::CycleSourceFilter, &mut state));
-        assert_eq!(state.registry.access_operation.as_deref(), Some("Pull"));
-        assert_eq!(state.registry.visible_access_events().len(), 2);
+        assert_eq!(state.registry.access.operation.as_deref(), Some("Pull"));
+        assert_eq!(state.registry.access.visible().len(), 2);
         assert!(handle(Action::CycleSourceFilter, &mut state));
-        assert_eq!(state.registry.access_operation.as_deref(), Some("Push"));
-        assert_eq!(state.registry.visible_access_events().len(), 1);
+        assert_eq!(state.registry.access.operation.as_deref(), Some("Push"));
+        assert_eq!(state.registry.access.visible().len(), 1);
         assert!(handle(Action::CycleSourceFilter, &mut state));
-        assert_eq!(state.registry.access_operation, None);
-        assert_eq!(state.registry.visible_access_events().len(), 3);
+        assert_eq!(state.registry.access.operation, None);
+        assert_eq!(state.registry.access.visible().len(), 3);
     }
 
     #[test]
     fn back_returns_to_recorded_origin() {
         let mut state = fixture();
-        state.registry.access_return_view = Some(View::RegistryRepositories);
+        state.registry.access.return_view = Some(View::RegistryRepositories);
         assert!(handle(Action::Back, &mut state));
         assert_eq!(state.view, View::RegistryRepositories);
         // Without a recorded origin, fall back to the registries list.
@@ -804,16 +635,16 @@ mod tests {
             );
             s
         };
-        let e = &state.registry.visible_access_events()[0].clone();
+        let e = &state.registry.access.visible()[0].clone();
         assert_eq!(caller_display(&state, e), "sp-orders-deploy");
     }
 
     #[test]
     fn yank_includes_image_and_raw_identity() {
         let mut state = fixture();
-        state.registry.access_events.as_mut().unwrap()[0].digest =
+        state.registry.access.events.as_mut().unwrap()[0].digest =
             Some("sha256:9f86d081884c7d659a2feaa0c55ad015".to_string());
-        state.registry.access_cursor = 0;
+        state.registry.access.cursor = 0;
         let y = yank_text(&state).unwrap();
         assert!(y.contains("Pull"));
         assert!(y.contains("ca-checkout-api:1.7.3"));
@@ -827,9 +658,9 @@ mod tests {
         let backend = TestBackend::new(170, 20);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_scope = Some("ca-checkout-api".to_string());
-        state.registry.access_exclude_self = true;
-        state.registry.access_hidden = Some(crate::azure::demo::self_identity());
+        state.registry.access.scope = Some("ca-checkout-api".to_string());
+        state.registry.access.exclude_self = true;
+        state.registry.access.hidden = Some(crate::azure::demo::self_identity());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let s = format!("{:?}", term.backend().buffer());
         assert!(s.contains("dana@contoso.com"), "caller column missing");
@@ -847,7 +678,7 @@ mod tests {
         let backend = TestBackend::new(200, 24);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_events = Some(Vec::new());
+        state.registry.access.events = Some(Vec::new());
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let s = format!("{:?}", term.backend().buffer());
         assert!(s.contains("possible causes:"));
@@ -863,8 +694,8 @@ mod tests {
         let backend = TestBackend::new(200, 30);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_scope = Some("ca-checkout-api".to_string());
-        state.registry.access_events = Some(Vec::new());
+        state.registry.access.scope = Some("ca-checkout-api".to_string());
+        state.registry.access.events = Some(Vec::new());
         state.registry.access_metrics =
             Some(crate::azure::demo::registry_activity(&AccessWindow::Day));
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
@@ -883,7 +714,7 @@ mod tests {
         let backend = TestBackend::new(140, 26);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_events = Some(Vec::new());
+        state.registry.access.events = Some(Vec::new());
         state.registry.access_metrics =
             Some(crate::azure::demo::registry_activity(&AccessWindow::Day));
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
@@ -916,7 +747,7 @@ mod tests {
         let backend = TestBackend::new(140, 26);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_scope = Some("ca-checkout-api".to_string());
+        state.registry.access.scope = Some("ca-checkout-api".to_string());
         state.registry.access_metrics =
             Some(crate::azure::demo::registry_activity(&AccessWindow::Day));
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
@@ -947,8 +778,8 @@ mod tests {
         let backend = TestBackend::new(120, 16);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.registry.access_events = None;
-        state.registry.access_error = Some(
+        state.registry.access.events = None;
+        state.registry.access.error = Some(
             "azure api error 400: Failed to resolve table or column expression named 'ContainerRegistryRepositoryEvents'".to_string(),
         );
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
@@ -960,38 +791,38 @@ mod tests {
     #[test]
     fn pushing_past_the_last_row_requests_an_older_page() {
         let mut state = fixture();
-        let len = state.registry.visible_access_events().len();
-        state.registry.access_cursor = len - 1;
+        let len = state.registry.access.visible().len();
+        state.registry.access.cursor = len - 1;
 
-        state.registry.access_truncated = false;
+        state.registry.access.truncated = false;
         handle(Action::MoveDown, &mut state);
-        assert!(!state.registry.access_fetch_older, "nothing older to get");
+        assert!(!state.registry.access.fetch_older, "nothing older to get");
 
-        state.registry.access_truncated = true;
+        state.registry.access.truncated = true;
         handle(Action::MoveDown, &mut state);
-        assert!(state.registry.access_fetch_older);
-        assert_eq!(state.registry.access_cursor, len - 1);
+        assert!(state.registry.access.fetch_older);
+        assert_eq!(state.registry.access.cursor, len - 1);
 
-        state.registry.access_fetch_older = false;
-        state.registry.access_cursor = 0;
+        state.registry.access.fetch_older = false;
+        state.registry.access.cursor = 0;
         handle(Action::GotoBottom, &mut state);
-        assert!(state.registry.access_fetch_older);
+        assert!(state.registry.access.fetch_older);
 
-        state.registry.access_fetch_older = false;
-        state.registry.access_loading_more = true;
+        state.registry.access.fetch_older = false;
+        state.registry.access.loading_more = true;
         handle(Action::MoveDown, &mut state);
-        assert!(!state.registry.access_fetch_older, "already loading");
+        assert!(!state.registry.access.fetch_older, "already loading");
     }
 
     #[test]
     fn scope_change_cancels_older_paging() {
         let mut state = fixture();
-        state.registry.access_truncated = true;
-        state.registry.access_loading_more = true;
-        state.registry.access_fetch_older = true;
+        state.registry.access.truncated = true;
+        state.registry.access.loading_more = true;
+        state.registry.access.fetch_older = true;
         handle(Action::SetWindowWeek, &mut state);
-        assert!(!state.registry.access_truncated);
-        assert!(!state.registry.access_loading_more);
-        assert!(!state.registry.access_fetch_older);
+        assert!(!state.registry.access.truncated);
+        assert!(!state.registry.access.loading_more);
+        assert!(!state.registry.access.fetch_older);
     }
 }

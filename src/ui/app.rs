@@ -12,8 +12,6 @@
 //! 3. Run the main loop until `state.should_quit`, drawing the active view
 //!    and applying input through the chord-aware key handler.
 
-#![allow(dead_code, unused_variables)]
-
 use std::io::{stdout, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,6 +34,7 @@ use tui_input::Input;
 use crate::azure::auth::AzureAuth;
 use crate::azure::az_exec::{self, AzExecOptions};
 use crate::azure::az_login::{self, AzLoginOptions};
+use crate::azure::client::percent_encode;
 use crate::azure::metrics::TimeRange;
 use crate::azure::resources::{Resource, ResourceKind};
 use crate::config::Config;
@@ -592,87 +591,7 @@ async fn event_loop(
                 generation,
                 result,
             } => {
-                // Stale-fetch guard: the user changed the filter / window / context
-                // after this fetch was issued, so its result no longer describes
-                // what's on screen. Drop it without touching the buffer or the
-                // loading flags — the fetch for the *current* generation owns those.
-                if generation != state.logs.generation {
-                    // Intentionally nothing: the in-flight current-generation fetch
-                    // still owns the loading flags and will populate the buffer.
-                } else {
-                    if append {
-                        state.logs.loading_more = false;
-                    } else {
-                        state.logs.loading = false;
-                    }
-                    match result {
-                        Ok(page) => {
-                            state.logs.last_error = None;
-                            state
-                                .logs
-                                .more_available
-                                .insert(resource_id.clone(), page.has_more);
-                            // Workspace ARM id (Container Apps, first page only) —
-                            // the scope `o` uses for the portal Logs deep-link.
-                            // Cache it; its absence on later pages must not evict a
-                            // known value.
-                            if let Some(ws) = page.workspace_arm_id {
-                                state.logs.workspace_ids.insert(resource_id.clone(), ws);
-                            }
-                            if append {
-                                let entry = state
-                                    .logs
-                                    .by_resource
-                                    .entry(resource_id.clone())
-                                    .or_default();
-                                entry.extend(page.lines);
-                            } else {
-                                state
-                                    .logs
-                                    .by_resource
-                                    .insert(resource_id.clone(), page.lines);
-                            }
-                            // Every landed page is a moment a pending anchor or an
-                            // armed error hunt can make progress — including appends,
-                            // which is how both chase rows the first page stopped
-                            // short of. Ordinary user-scrolled appends carry neither,
-                            // so their cursor never jumps.
-                            resolve_pending_anchor(state, &resource_id);
-                            crate::ui::views::logs::advance_error_hunt(state, &resource_id);
-                        }
-                        Err(e) => {
-                            // A Container App whose historical logs we may not
-                            // read (no access to the environment / workspace)
-                            // can still be tailed: the stream only needs the
-                            // app itself. Fall back instead of dead-ending.
-                            let fallback = !append
-                                && !state.logs.live
-                                && is_access_denied(&e)
-                                && matches!(state.view, View::Logs | View::LogDetail)
-                                && state.selected_resource().is_some_and(|r| {
-                                    r.id == resource_id
-                                        && r.kind
-                                            == crate::azure::resources::ResourceKind::ContainerApp
-                                });
-                            state.logs.last_error = Some(e);
-                            // The chain is broken — don't leave the "searching…"
-                            // chip up with nothing in flight. The pending anchor is
-                            // kept: the next fresh page resolves it as usual.
-                            state.logs.error_hunt = false;
-                            if fallback {
-                                state.logs.live = true;
-                                state.set_status(
-                                    "no access to historical logs — showing live tail (t toggles)",
-                                );
-                                start_live_tail(state, auth, tx);
-                            }
-                        }
-                    }
-                    // Anchor/hunt resolution above may have raised
-                    // `fetch_more_requested`; the usual drain point runs only on
-                    // key events, so chain the next page here.
-                    drain_fetch_more_requested(state, auth, tx);
-                }
+                apply_logs_loaded(state, auth, tx, resource_id, append, generation, result);
             }
             AppEvent::LiveLog {
                 resource_id,
@@ -1051,7 +970,15 @@ async fn event_loop(
                 append,
                 result,
             } => {
-                apply_storage_access_page(state, auth, tx, generation, append, result);
+                apply_access_page(
+                    state,
+                    auth,
+                    tx,
+                    |s| &mut s.storage.access,
+                    generation,
+                    append,
+                    result,
+                );
             }
             AppEvent::RegistriesLoaded { scope, result } => {
                 // Stale scope — see the `ResourcesLoaded` arm.
@@ -1152,12 +1079,20 @@ async fn event_loop(
                 append,
                 result,
             } => {
-                apply_registry_access_page(state, auth, tx, generation, append, result);
+                apply_access_page(
+                    state,
+                    auth,
+                    tx,
+                    |s| &mut s.registry.access,
+                    generation,
+                    append,
+                    result,
+                );
             }
             AppEvent::RegistryAccessMetricsLoaded { generation, result } => {
                 // Same stale-scope rule as `RegistryAccessLoaded`: the chart's
                 // window is part of the generation-guarded query scope.
-                if generation == state.registry.access_generation {
+                if generation == state.registry.access.generation {
                     state.registry.access_metrics_pending = false;
                     match result {
                         Ok(activity) => {
@@ -1399,7 +1334,15 @@ async fn event_loop(
                 append,
                 result,
             } => {
-                apply_key_vault_access_page(state, auth, tx, generation, append, result);
+                apply_access_page(
+                    state,
+                    auth,
+                    tx,
+                    |s| &mut s.key_vault.access,
+                    generation,
+                    append,
+                    result,
+                );
             }
             AppEvent::AppRegistrationsLoaded { scope, result } => {
                 // Stale scope (a re-login may have changed tenants) — see the
@@ -1864,6 +1807,15 @@ fn forward_to_focused_text_input(state: &mut AppState, key: crossterm::event::Ke
 /// reserve `Esc` / `Enter`.
 fn focused_input_takes(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
     match state.focus_kind() {
+        // `Ctrl-s` is the logs search box's "run it server-side" commit key.
+        Some(crate::ui::state::InputKind::Filter)
+            if key.code == KeyCode::Char('s')
+                && key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+        {
+            false
+        }
         Some(crate::ui::state::InputKind::Filter) => !matches!(
             key.code,
             KeyCode::Esc
@@ -1993,10 +1945,81 @@ fn palette_completion_candidates() -> Vec<String> {
     }
     // Legacy vim-style aliases for `quit` — still recognised by `run_command`
     // and worth completing so muscle memory works.
-    for extra in ["qa", "qa!", "quitall"] {
+    for extra in ["qa", "qa!", "quitall", "set number", "set nonumber"] {
         out.push(extra.to_string());
     }
     out
+}
+
+/// `:set <option>` with vim's spellings: `number` / `nu` turns the option on,
+/// a `no` prefix turns it off, a trailing `!` (or `inv` prefix) toggles, and
+/// a trailing `?` reports it. The only option so far is the line-number
+/// gutter; the new value lands in the config and is saved on exit.
+fn set_option(state: &mut AppState, option: &str) {
+    let (name, query) = match option.strip_suffix('?') {
+        Some(name) => (name, true),
+        None => (option, false),
+    };
+    let (name, bang) = match name.strip_suffix('!') {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    let current = state.config.line_numbers;
+    let value = match name {
+        "number" | "nu" if bang => !current,
+        "invnumber" | "invnu" => !current,
+        "number" | "nu" => true,
+        "nonumber" | "nonu" => false,
+        _ => {
+            state.set_status(format!("unknown option: {option}"));
+            return;
+        }
+    };
+    if query {
+        let shown = if current { "number" } else { "nonumber" };
+        state.set_status(format!("  {shown}"));
+        return;
+    }
+    state.config.line_numbers = value;
+}
+
+/// `:N` — put the cursor on line `N` (1-based, as numbered in the gutter) of
+/// the view on screen. Text views, the logs table and every list / table go
+/// through their shared cursor; a number outside `1..=len` is refused with
+/// the valid range rather than clamped, so a typo doesn't silently land at
+/// the end.
+fn goto_line(state: &mut AppState, line: usize) {
+    let rows_len =
+        (state.rows.tracks(state.view) && !state.rows.is_empty()).then(|| state.rows.len());
+    let len = if let Some(pager) = state.active_pager() {
+        pager.line_count()
+    } else if state.view == View::Logs {
+        state
+            .selected_resource()
+            .map(|r| state.visible_log_lines(&r.id).len())
+            .unwrap_or(0)
+    } else if let Some(len) = rows_len {
+        len
+    } else {
+        state.set_status("no numbered lines in this view");
+        return;
+    };
+    if line == 0 || line > len {
+        state.set_status(match len {
+            0 => "nothing to jump to".to_string(),
+            _ => format!("line {line} out of range (1–{len})"),
+        });
+        return;
+    }
+    let target = line - 1;
+    if let Some(pager) = state.active_pager_mut() {
+        pager.goto(target);
+    } else if state.view == View::Logs {
+        state.logs.scroll = target;
+    } else {
+        let from = state.rows.cursor();
+        move_row_cursor(state, from, target);
+    }
 }
 
 /// Parse and execute a command palette buffer. Unknown commands surface a
@@ -2012,6 +2035,18 @@ fn run_command(state: &mut AppState, cmd: &str) {
     // accidental Esc press.
     if matches!(trimmed, "q" | "quit" | "qa" | "qa!" | "quitall") {
         state.should_quit = true;
+        return;
+    }
+
+    // `:52` — jump to that line of whatever is on screen.
+    if let Ok(line) = trimmed.parse::<usize>() {
+        goto_line(state, line);
+        return;
+    }
+
+    // `:set number` and friends — vim's option syntax.
+    if let Some(option) = trimmed.strip_prefix("set ").or(trimmed.strip_prefix("se ")) {
+        set_option(state, option.trim());
         return;
     }
 
@@ -2337,11 +2372,16 @@ fn view_dispatch(action: Action, state: &mut AppState) -> bool {
         View::List => crate::ui::views::list::handle(action, state),
         View::Detail => crate::ui::views::detail::handle(action, state),
         View::Logs => crate::ui::views::logs::handle(action, state),
-        View::LogDetail => crate::ui::views::logs_detail::handle(action, state),
+        // Pager-only text views: every key they take is handled by the shared
+        // pager in `view_handle`.
+        View::LogDetail
+        | View::ApimPolicy
+        | View::StorageBlobDetail
+        | View::StorageQueueMessages
+        | View::LogicAppContent => false,
         View::EnvVars => crate::ui::views::env_vars::handle(action, state),
         View::ApimApis => crate::ui::views::apim_apis::handle(action, state),
         View::ApimOperations => crate::ui::views::apim_operations::handle(action, state),
-        View::ApimPolicy => crate::ui::views::apim_policy::handle(action, state),
         View::AppGatewayBackends => crate::ui::views::appgw_backends::handle(action, state),
         View::StorageAccounts => crate::ui::views::storage_accounts::handle(action, state),
         View::StorageAccountOverview => {
@@ -2349,11 +2389,7 @@ fn view_dispatch(action: Action, state: &mut AppState) -> bool {
         }
         View::StorageContainers => crate::ui::views::storage_containers::handle(action, state),
         View::StorageBlobs => crate::ui::views::storage_blobs::handle(action, state),
-        View::StorageBlobDetail => crate::ui::views::storage_blob_detail::handle(action, state),
         View::StorageQueues => crate::ui::views::storage_queues::handle(action, state),
-        View::StorageQueueMessages => {
-            crate::ui::views::storage_queue_messages::handle(action, state)
-        }
         View::StorageAccessLogs => crate::ui::views::storage_access::handle(action, state),
         View::LogicApps => crate::ui::views::logic_apps::handle(action, state),
         View::LogicAppRuns => crate::ui::views::logic_app_runs::handle(action, state),
@@ -2361,7 +2397,6 @@ fn view_dispatch(action: Action, state: &mut AppState) -> bool {
             crate::ui::views::logic_app_trigger_history::handle(action, state)
         }
         View::LogicAppRunDetail => crate::ui::views::logic_app_run_detail::handle(action, state),
-        View::LogicAppContent => crate::ui::views::logic_app_content::handle(action, state),
         View::Registries => crate::ui::views::registries::handle(action, state),
         View::RegistryRepositories => {
             crate::ui::views::registry_repositories::handle(action, state)
@@ -2858,6 +2893,11 @@ fn portal_url_for(state: &AppState) -> Option<String> {
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
             let query = crate::azure::logs::portal_query(r, lines)?;
+            // Carry a server-side search over, so the portal shows the same rows.
+            let query = match state.logs.server_query.as_deref() {
+                Some(term) => crate::azure::logs::with_text_filter(&query, term),
+                None => query,
+            };
             let selected_ts = crate::ui::views::logs_detail::selected_line(state).map(|l| l.ts);
             let timespan = match selected_ts {
                 Some(ts) => logs_timespan_around(ts),
@@ -3259,22 +3299,6 @@ fn logs_timespan_around(ts: chrono::DateTime<chrono::Utc>) -> String {
     let half = chrono::Duration::seconds(30);
     let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
     format!("{}/{}", fmt(ts - half), fmt(ts + half))
-}
-
-/// Percent-encode a string for use as a single Azure-portal deep-link path
-/// segment: everything outside the RFC 3986 *unreserved* set (`A-Za-z0-9-_.~`)
-/// is escaped, including `/` → `%2F`, so a multi-segment resource id or a KQL
-/// body with slashes/pipes can't break the blade's `/`-delimited path parsing.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Resolve what `y` should copy from the currently-visible view. The logs
@@ -3690,6 +3714,12 @@ fn after_action(
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
 ) {
+    // The logs view changed its fetch scope (server-side search applied or
+    // cleared): force the refetch, for the same reason as the toggles below.
+    if std::mem::take(&mut state.logs.refetch_requested) && state.view == View::Logs {
+        kick_off_loads_for_view(state, auth, tx, /* force */ true);
+        return;
+    }
     match action {
         // Changing the logs fetch scope (errors-only toggle, time window) must
         // ALWAYS spawn a fresh fetch, even while a prior one is still in flight —
@@ -3735,24 +3765,24 @@ fn after_action(
         // applied it) — spawn the refetch past the pending-flag debounce.
         Action::OpenSelected
             if state.view == View::KeyVaultAccessLogs
-                && !state.key_vault.access_window_input_active
-                && state.key_vault.access_events.is_none() =>
+                && !state.key_vault.access.window_input_active
+                && state.key_vault.access.events.is_none() =>
         {
             kick_off_loads_for_view(state, auth, tx, /* force */ true);
         }
         // Same custom-window-commit spawn for the ACR access-logs view.
         Action::OpenSelected
             if state.view == View::RegistryAccessLogs
-                && !state.registry.access_window_input_active
-                && state.registry.access_events.is_none() =>
+                && !state.registry.access.window_input_active
+                && state.registry.access.events.is_none() =>
         {
             kick_off_loads_for_view(state, auth, tx, /* force */ true);
         }
         // Same custom-window-commit spawn for the storage access-logs view.
         Action::OpenSelected
             if state.view == View::StorageAccessLogs
-                && !state.storage.access_window_input_active
-                && state.storage.access_events.is_none() =>
+                && !state.storage.access.window_input_active
+                && state.storage.access.events.is_none() =>
         {
             kick_off_loads_for_view(state, auth, tx, /* force */ true);
         }
@@ -3834,13 +3864,13 @@ fn after_action(
     }
     // Access logs (Key Vault / Storage / Registry): same flag-and-drain for
     // the older-than page.
-    if std::mem::take(&mut state.key_vault.access_fetch_older) {
+    if std::mem::take(&mut state.key_vault.access.fetch_older) {
         fetch_older_key_vault_access(state, auth, tx);
     }
-    if std::mem::take(&mut state.storage.access_fetch_older) {
+    if std::mem::take(&mut state.storage.access.fetch_older) {
         fetch_older_storage_access(state, auth, tx);
     }
-    if std::mem::take(&mut state.registry.access_fetch_older) {
+    if std::mem::take(&mut state.registry.access.fetch_older) {
         fetch_older_registry_access(state, auth, tx);
     }
     // Cosmos items: same flag-and-drain for the scroll-near-bottom page.
@@ -4305,6 +4335,7 @@ fn kick_off_loads_for_view(
                         state.logs.range,
                         state.logs.errors_only,
                         state.logs.hide_health,
+                        state.logs.server_query.clone(),
                         None,
                         around,
                         state.logs.generation,
@@ -4525,29 +4556,29 @@ fn kick_off_loads_for_view(
         }
         View::StorageAccessLogs => {
             if let Some(account) = state.storage.selected_account.clone() {
-                let cached = state.storage.access_events.is_some();
-                let in_flight = state.storage.access_pending;
+                let cached = state.storage.access.events.is_some();
+                let in_flight = state.storage.access.pending;
                 if force || (!cached && !in_flight) {
                     if force {
-                        state.storage.access_events = None;
-                        state.storage.access_error = None;
+                        state.storage.access.events = None;
+                        state.storage.access.error = None;
                     }
                     // Every spawn owns the buffer: bump the generation so an
                     // older in-flight page is discarded when it lands (see the
                     // KV access view's kick for the rationale).
-                    state.storage.access_generation =
-                        state.storage.access_generation.wrapping_add(1);
-                    state.storage.access_pending = true;
-                    state.storage.access_loading_more = false;
+                    state.storage.access.generation =
+                        state.storage.access.generation.wrapping_add(1);
+                    state.storage.access.pending = true;
+                    state.storage.access.loading_more = false;
                     spawn_load_storage_access(
                         auth.clone(),
                         account,
-                        state.storage.access_window.clone(),
-                        state.storage.access_scope.clone(),
-                        state.storage.access_exclude_self,
+                        state.storage.access.window.clone(),
+                        state.storage.access.scope.clone(),
+                        state.storage.access.exclude_self,
                         None,
                         /* append */ false,
-                        state.storage.access_generation,
+                        state.storage.access.generation,
                         tx.clone(),
                     );
                 }
@@ -4638,29 +4669,29 @@ fn kick_off_loads_for_view(
         }
         View::RegistryAccessLogs => {
             if let Some(registry) = state.registry.selected_registry.clone() {
-                let cached = state.registry.access_events.is_some();
-                let in_flight = state.registry.access_pending;
+                let cached = state.registry.access.events.is_some();
+                let in_flight = state.registry.access.pending;
                 if force || (!cached && !in_flight) {
                     if force {
-                        state.registry.access_events = None;
-                        state.registry.access_error = None;
+                        state.registry.access.events = None;
+                        state.registry.access.error = None;
                     }
                     // Every spawn owns the buffer: bump the generation so an
                     // older in-flight page is discarded when it lands (see the
                     // KV access view's kick for the rationale).
-                    state.registry.access_generation =
-                        state.registry.access_generation.wrapping_add(1);
-                    state.registry.access_pending = true;
-                    state.registry.access_loading_more = false;
+                    state.registry.access.generation =
+                        state.registry.access.generation.wrapping_add(1);
+                    state.registry.access.pending = true;
+                    state.registry.access.loading_more = false;
                     spawn_load_registry_access(
                         auth.clone(),
                         registry.clone(),
-                        state.registry.access_window.clone(),
-                        state.registry.access_scope.clone(),
-                        state.registry.access_exclude_self,
+                        state.registry.access.window.clone(),
+                        state.registry.access.scope.clone(),
+                        state.registry.access.exclude_self,
                         None,
                         /* append */ false,
-                        state.registry.access_generation,
+                        state.registry.access.generation,
                         tx.clone(),
                     );
                 }
@@ -4679,8 +4710,8 @@ fn kick_off_loads_for_view(
                     spawn_load_registry_access_metrics(
                         auth.clone(),
                         registry,
-                        state.registry.access_window.clone(),
-                        state.registry.access_generation,
+                        state.registry.access.window.clone(),
+                        state.registry.access.generation,
                         tx.clone(),
                     );
                 }
@@ -5031,29 +5062,29 @@ fn kick_off_loads_for_view(
         }
         View::KeyVaultAccessLogs => {
             if let Some(vault) = state.key_vault.selected_vault.clone() {
-                let cached = state.key_vault.access_events.is_some();
-                let in_flight = state.key_vault.access_pending;
+                let cached = state.key_vault.access.events.is_some();
+                let in_flight = state.key_vault.access.pending;
                 if force || (!cached && !in_flight) {
                     if force {
-                        state.key_vault.access_events = None;
-                        state.key_vault.access_error = None;
+                        state.key_vault.access.events = None;
+                        state.key_vault.access.error = None;
                     }
                     // Every spawn owns the buffer: bump the generation so an
                     // older in-flight page is discarded when it lands instead
                     // of clobbering this fetch's flags (mirrors the logs view).
-                    state.key_vault.access_generation =
-                        state.key_vault.access_generation.wrapping_add(1);
-                    state.key_vault.access_pending = true;
-                    state.key_vault.access_loading_more = false;
+                    state.key_vault.access.generation =
+                        state.key_vault.access.generation.wrapping_add(1);
+                    state.key_vault.access.pending = true;
+                    state.key_vault.access.loading_more = false;
                     spawn_load_key_vault_access(
                         auth.clone(),
                         vault,
-                        state.key_vault.access_window.clone(),
-                        state.key_vault.access_scope.clone(),
-                        state.key_vault.access_exclude_self,
+                        state.key_vault.access.window.clone(),
+                        state.key_vault.access.scope.clone(),
+                        state.key_vault.access.exclude_self,
                         None,
                         /* append */ false,
-                        state.key_vault.access_generation,
+                        state.key_vault.access.generation,
                         tx.clone(),
                     );
                 }
@@ -5168,6 +5199,116 @@ fn kick_off_loads_for_view(
     }
 }
 
+/// A logs page landed (`AppEvent::LogsLoaded`): install it, unless it was
+/// issued under a fetch scope the user has since moved on from.
+fn apply_logs_loaded(
+    state: &mut AppState,
+    auth: &AzureAuth,
+    tx: &UnboundedSender<AppEvent>,
+    resource_id: String,
+    append: bool,
+    generation: u64,
+    result: Result<crate::azure::logs::LogsPage, String>,
+) {
+    // Stale-fetch guard: the user changed the filter / window / context
+    // after this fetch was issued, so its result no longer describes
+    // what's on screen. Drop it without touching the buffer or the
+    // loading flags — the fetch for the *current* generation owns those.
+    if generation != state.logs.generation {
+        // Intentionally nothing: the in-flight current-generation fetch
+        // still owns the loading flags and will populate the buffer.
+    } else {
+        if append {
+            state.logs.loading_more = false;
+        } else {
+            state.logs.loading = false;
+        }
+        // Rows kept on screen from the previous fetch scope are
+        // replaced by this page (see `LogsCache::stale`).
+        let was_stale = !append && std::mem::take(&mut state.logs.stale);
+        match result {
+            Ok(page) => {
+                state.logs.last_error = None;
+                state
+                    .logs
+                    .more_available
+                    .insert(resource_id.clone(), page.has_more);
+                // Workspace ARM id (Container Apps, first page only) —
+                // the scope `o` uses for the portal Logs deep-link.
+                // Cache it; its absence on later pages must not evict a
+                // known value.
+                if let Some(ws) = page.workspace_arm_id {
+                    state.logs.workspace_ids.insert(resource_id.clone(), ws);
+                }
+                if append {
+                    let entry = state
+                        .logs
+                        .by_resource
+                        .entry(resource_id.clone())
+                        .or_default();
+                    entry.extend(page.lines);
+                } else {
+                    state
+                        .logs
+                        .by_resource
+                        .insert(resource_id.clone(), page.lines);
+                    if was_stale {
+                        // The cursor indexed the old rows; start
+                        // at the top unless the anchor below
+                        // re-selects the line it was on.
+                        state.logs.scroll = 0;
+                        state.logs.view_top.set(0);
+                    }
+                }
+                // Every landed page is a moment a pending anchor or an
+                // armed error hunt can make progress — including appends,
+                // which is how both chase rows the first page stopped
+                // short of. Ordinary user-scrolled appends carry neither,
+                // so their cursor never jumps.
+                resolve_pending_anchor(state, &resource_id);
+                crate::ui::views::logs::advance_error_hunt(state, &resource_id);
+            }
+            Err(e) => {
+                // A Container App whose historical logs we may not
+                // read (no access to the environment / workspace)
+                // can still be tailed: the stream only needs the
+                // app itself. Fall back instead of dead-ending.
+                let fallback = !append
+                    && !state.logs.live
+                    && is_access_denied(&e)
+                    && matches!(state.view, View::Logs | View::LogDetail)
+                    && state.selected_resource().is_some_and(|r| {
+                        r.id == resource_id
+                            && r.kind == crate::azure::resources::ResourceKind::ContainerApp
+                    });
+                state.logs.last_error = Some(e);
+                // The stale rows belong to a scope this fetch was
+                // meant to replace; left up they would hide the
+                // error (it only renders over an empty buffer).
+                if was_stale {
+                    state.logs.by_resource.remove(&resource_id);
+                    state.logs.scroll = 0;
+                    state.logs.view_top.set(0);
+                }
+                // The chain is broken — don't leave the "searching…"
+                // chip up with nothing in flight. The pending anchor is
+                // kept: the next fresh page resolves it as usual.
+                state.logs.error_hunt = false;
+                if fallback {
+                    state.logs.live = true;
+                    state
+                        .set_status("no access to historical logs — showing live tail (t toggles)");
+                    start_live_tail(state, auth, tx);
+                }
+            }
+        }
+        // Anchor/hunt resolution above may have raised
+        // `fetch_more_requested`; the usual drain point runs only on
+        // key events, so chain the next page here.
+        drain_fetch_more_requested(state, auth, tx);
+    }
+}
+
 /// Resolve `logs.pending_anchor` against the buffer that just landed: re-select
 /// the anchored line (or the nearest by time) and center it. But only once the
 /// buffer actually reaches the anchor's timestamp or the window has no older
@@ -5240,6 +5381,7 @@ fn drain_fetch_more_requested(
         state.logs.range,
         state.logs.errors_only,
         state.logs.hide_health,
+        state.logs.server_query.clone(),
         Some(older_than),
         // Pagination never applies to a context window — it's a bounded slice.
         None,
@@ -5477,7 +5619,7 @@ fn render_quit_modal(f: &mut ratatui::Frame, area: Rect, state: &AppState, theme
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
-    let popup = centered_fixed_rect(50, 7, area);
+    let popup = crate::ui::views::centered(50, 7, area);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
@@ -5569,7 +5711,7 @@ fn render_exec_picker(f: &mut ratatui::Frame, area: Rect, state: &AppState, them
     let width = u16::try_from(content_w + 2).unwrap_or(u16::MAX);
     // rows + blank + hint, plus the two border lines.
     let height = u16::try_from(picker.containers.len() + 2 + 2).unwrap_or(u16::MAX);
-    let popup = centered_fixed_rect(width, height, area);
+    let popup = crate::ui::views::centered(width, height, area);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
@@ -6081,7 +6223,7 @@ fn render_auth_modal(f: &mut ratatui::Frame, area: Rect, state: &AppState, theme
         AuthPrompt::TenantInput => 9,
         AuthPrompt::Hidden => return,
     };
-    let popup = centered_fixed_rect(64, height, area);
+    let popup = crate::ui::views::centered(64, height, area);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
@@ -6214,19 +6356,6 @@ fn truncate_error(s: &str, width: usize) -> String {
     out
 }
 
-/// Centered rect of a fixed cell size (vs. percentage-based). Clamps to
-/// `area` if the requested size doesn't fit.
-fn centered_fixed_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let w = width.min(area.width);
-    let h = height.min(area.height);
-    Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    }
-}
-
 /// Render the one-line command palette at `area`, styled like the search
 /// input but with a `:` prompt instead of `>`.
 fn render_command_bar(f: &mut ratatui::Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -6324,19 +6453,43 @@ fn spawn_ticker(tx: UnboundedSender<AppEvent>) {
 // refuses every scope in demo mode, so a path missed here fails closed
 // instead of reaching a live tenant.
 
-fn spawn_load_subscriptions(auth: AzureAuth, scope: u64, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SubscriptionsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::subscriptions()),
-        });
-        return;
+/// `{e:#}` — an error with its whole context chain, as the UI shows it.
+fn err_string(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+/// Run one background fetch and post the event it resolves to.
+///
+/// The demo tenant answers without awaiting anything (every `azure::*` fetch
+/// short-circuits on `auth.is_demo()`), so its event is delivered before this
+/// returns — demo mode and the tests need no runtime for it.
+fn spawn_event<Fut>(
+    auth: AzureAuth,
+    tx: UnboundedSender<AppEvent>,
+    fetch: impl FnOnce(AzureAuth) -> Fut,
+) where
+    Fut: std::future::Future<Output = AppEvent> + Send + 'static,
+{
+    use futures::FutureExt;
+    let demo = auth.is_demo();
+    let mut fut = Box::pin(fetch(auth));
+    if demo {
+        if let Some(event) = (&mut fut).now_or_never() {
+            let _ = tx.send(event);
+            return;
+        }
     }
     tokio::spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+}
+
+fn spawn_load_subscriptions(auth: AzureAuth, scope: u64, tx: UnboundedSender<AppEvent>) {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::subscriptions::list(&auth)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SubscriptionsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::SubscriptionsLoaded { scope, result }
     });
 }
 
@@ -6346,18 +6499,11 @@ fn spawn_load_resources(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::ResourcesLoaded {
-            scope,
-            result: Ok(crate::azure::demo::resources(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::resources::list(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ResourcesLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::ResourcesLoaded { scope, result }
     });
 }
 
@@ -6367,24 +6513,16 @@ fn spawn_load_metrics(
     range: TimeRange,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::MetricsLoaded {
-            resource_id: resource.id.clone(),
-            range,
-            result: Ok(crate::azure::demo::metrics(&resource, range)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let resource_id = resource.id.clone();
         let result = crate::azure::metrics::fetch(&auth, &resource, range)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::MetricsLoaded {
+            .map_err(err_string);
+        AppEvent::MetricsLoaded {
             resource_id,
             range,
             result,
-        });
+        }
     });
 }
 
@@ -6595,22 +6733,14 @@ fn spawn_load_function_app_settings(
     resource_id: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::function_app_settings(&resource_id));
-        let _ = tx.send(AppEvent::FunctionAppSettingsLoaded {
-            resource_id,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::function_app_settings::fetch(&auth, &resource_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::FunctionAppSettingsLoaded {
+            .map_err(err_string);
+        AppEvent::FunctionAppSettingsLoaded {
             resource_id,
             result,
-        });
+        }
     });
 }
 
@@ -6619,36 +6749,23 @@ fn spawn_load_function_app_triggers(
     resource_id: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::function_app_triggers(&resource_id));
-        let _ = tx.send(AppEvent::FunctionAppTriggersLoaded {
-            resource_id,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::function_app_triggers::fetch(&auth, &resource_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::FunctionAppTriggersLoaded {
+            .map_err(err_string);
+        AppEvent::FunctionAppTriggersLoaded {
             resource_id,
             result,
-        });
+        }
     });
 }
 
 fn spawn_resolve_principal(auth: AzureAuth, object_id: String, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::principal_display_name(&object_id));
-        let _ = tx.send(AppEvent::PrincipalResolved { object_id, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::principals::resolve_display_name(&auth, &object_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::PrincipalResolved { object_id, result });
+            .map_err(err_string);
+        AppEvent::PrincipalResolved { object_id, result }
     });
 }
 
@@ -6794,30 +6911,20 @@ fn spawn_missing_list_health(
 }
 
 fn spawn_load_apim_apis(auth: AzureAuth, service_id: String, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::apim_apis(&service_id));
-        let _ = tx.send(AppEvent::ApimApisLoaded { service_id, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::apim::list_apis(&auth, &service_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ApimApisLoaded { service_id, result });
+            .map_err(err_string);
+        AppEvent::ApimApisLoaded { service_id, result }
     });
 }
 
 fn spawn_load_apim_operations(auth: AzureAuth, api_id: String, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::apim_operations(&api_id));
-        let _ = tx.send(AppEvent::ApimOperationsLoaded { api_id, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::apim::list_operations(&auth, &api_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ApimOperationsLoaded { api_id, result });
+            .map_err(err_string);
+        AppEvent::ApimOperationsLoaded { api_id, result }
     });
 }
 
@@ -6826,42 +6933,26 @@ fn spawn_load_apim_operation_policy(
     operation_id: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::apim_operation_policy(&operation_id));
-        let _ = tx.send(AppEvent::ApimOperationPolicyLoaded {
-            operation_id,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::apim::fetch_operation_policy(&auth, &operation_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ApimOperationPolicyLoaded {
+            .map_err(err_string);
+        AppEvent::ApimOperationPolicyLoaded {
             operation_id,
             result,
-        });
+        }
     });
 }
 
 fn spawn_load_appgw_backends(auth: AzureAuth, resource_id: String, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::appgw_backends(&resource_id));
-        let _ = tx.send(AppEvent::AppGatewayBackendsLoaded {
-            resource_id,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::appgw_backends::list_backend_pools(&auth, &resource_id)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::AppGatewayBackendsLoaded {
+            .map_err(err_string);
+        AppEvent::AppGatewayBackendsLoaded {
             resource_id,
             result,
-        });
+        }
     });
 }
 
@@ -6871,18 +6962,11 @@ fn spawn_load_storage_accounts(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::StorageAccountsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::storage_accounts(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::storage::list_accounts(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageAccountsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::StorageAccountsLoaded { scope, result }
     });
 }
 
@@ -6891,19 +6975,12 @@ fn spawn_load_storage_containers(
     account: crate::azure::storage::StorageAccount,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::StorageContainersLoaded {
-            account_id: account.id.clone(),
-            result: Ok(crate::azure::demo::storage_containers(&account)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let account_id = account.id.clone();
         let result = crate::azure::storage::list_containers(&auth, &account)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageContainersLoaded { account_id, result });
+            .map_err(err_string);
+        AppEvent::StorageContainersLoaded { account_id, result }
     });
 }
 
@@ -7004,19 +7081,12 @@ fn spawn_load_storage_overview(
     account: crate::azure::storage::StorageAccount,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::StorageOverviewLoaded {
-            account_id: account.id.clone(),
-            result: Ok(crate::azure::demo::storage_overview(&account)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let account_id = account.id.clone();
         let result = crate::azure::storage::fetch_account_overview_stats(&auth, &account)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageOverviewLoaded { account_id, result });
+            .map_err(err_string);
+        AppEvent::StorageOverviewLoaded { account_id, result }
     });
 }
 
@@ -7032,21 +7102,7 @@ fn spawn_load_storage_blobs(
     tx: UnboundedSender<AppEvent>,
 ) {
     let key = crate::ui::state::StorageCache::blob_listing_key(&account_name, &container, &prefix);
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::storage_blobs(
-            &account_name,
-            &container,
-            &prefix,
-            marker.as_deref(),
-        ));
-        let _ = tx.send(AppEvent::StorageBlobsLoaded {
-            key,
-            from_marker: marker,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::storage::list_blobs(
             &auth,
             &account_name,
@@ -7055,12 +7111,12 @@ fn spawn_load_storage_blobs(
             marker.as_deref(),
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageBlobsLoaded {
+        .map_err(err_string);
+        AppEvent::StorageBlobsLoaded {
             key,
             from_marker: marker,
             result,
-        });
+        }
     });
 }
 
@@ -7246,19 +7302,12 @@ fn spawn_load_storage_queues(
     account: crate::azure::storage::StorageAccount,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::StorageQueuesLoaded {
-            account_id: account.id.clone(),
-            result: Ok(crate::azure::demo::storage_queues(&account)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let account_id = account.id.clone();
         let result = crate::azure::storage::list_queues(&auth, &account)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageQueuesLoaded { account_id, result });
+            .map_err(err_string);
+        AppEvent::StorageQueuesLoaded { account_id, result }
     });
 }
 
@@ -7269,19 +7318,11 @@ fn spawn_peek_storage_queue(
     tx: UnboundedSender<AppEvent>,
 ) {
     let key = crate::ui::state::StorageCache::messages_key(&account_name, &queue);
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::storage_queue_messages(
-            &account_name,
-            &queue,
-        ));
-        let _ = tx.send(AppEvent::StorageQueueMessagesLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::storage::peek_messages(&auth, &account_name, &queue)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageQueueMessagesLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::StorageQueueMessagesLoaded { key, result }
     });
 }
 
@@ -7296,18 +7337,7 @@ fn spawn_load_storage_blob_preview(
     blob: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let key =
-            crate::ui::state::StorageCache::blob_preview_key(&account_name, &container, &blob);
-        let result = Ok(crate::azure::demo::blob_preview(
-            &account_name,
-            &container,
-            &blob,
-        ));
-        let _ = tx.send(AppEvent::StorageBlobPreviewLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let key =
             crate::ui::state::StorageCache::blob_preview_key(&account_name, &container, &blob);
         let result = crate::azure::storage::preview_blob(
@@ -7318,8 +7348,8 @@ fn spawn_load_storage_blob_preview(
             STORAGE_PREVIEW_MAX_BYTES,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageBlobPreviewLoaded { key, result });
+        .map_err(err_string);
+        AppEvent::StorageBlobPreviewLoaded { key, result }
     });
 }
 
@@ -7338,20 +7368,7 @@ fn spawn_load_storage_access(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let mut page =
-            crate::azure::demo::storage_access(&window, container.as_deref(), exclude_self);
-        if let Some(before) = before {
-            page.events.retain(|e| e.ts < before);
-        }
-        let _ = tx.send(AppEvent::StorageAccessLoaded {
-            generation,
-            append,
-            result: Ok(page),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::storage_logs::fetch(
             &auth,
             &account,
@@ -7361,104 +7378,74 @@ fn spawn_load_storage_access(
             before,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::StorageAccessLoaded {
+        .map_err(err_string);
+        AppEvent::StorageAccessLoaded {
             generation,
             append,
             result,
-        });
+        }
     });
 }
 
-/// Land one storage access-log page (see `AppEvent::StorageAccessLoaded`).
-fn apply_storage_access_page(
+/// Land one access-log page in the view `log` picks out of `AppState` — see
+/// [`crate::ui::access_log::AccessLog::land_page`] for the stale-scope and
+/// failed-older-page rules.
+fn apply_access_page<E: crate::azure::key_vault_logs::AccessRow, S>(
     state: &mut AppState,
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
+    log: fn(&mut AppState) -> &mut crate::ui::access_log::AccessLog<E, S>,
     generation: u64,
     append: bool,
-    result: Result<crate::azure::storage_logs::AccessPage, String>,
+    result: Result<crate::azure::key_vault_logs::AccessPage<E>, String>,
 ) {
-    // Same stale-scope rule as `KeyVaultAccessLoaded`.
-    if generation == state.storage.access_generation {
-        state.storage.access_pending = false;
-        state.storage.access_loading_more = false;
-        match result {
-            Ok(page) => {
-                // OAuth object ids resolve to directory names via
-                // Graph — best-effort, cached, deduped like the
-                // SQL audit roll-up's resolution.
-                for e in &page.events {
-                    let Some(id) = crate::azure::sql_audit::graph_candidate(&e.identity) else {
-                        continue;
-                    };
-                    if state.principals.by_id.contains_key(&id)
-                        || state.principals.failed.contains(&id)
-                        || state.principals.pending.contains(&id)
-                    {
-                        continue;
-                    }
-                    state.principals.pending.insert(id.clone());
-                    spawn_resolve_principal(auth.clone(), id, tx.clone());
-                }
-                state.storage.access_error = None;
-                state.storage.access_truncated = page.truncated;
-                if append {
-                    // Older-than page: extend, keep the cursor
-                    // where the user was scrolling.
-                    state
-                        .storage
-                        .access_events
-                        .get_or_insert_with(Vec::new)
-                        .extend(page.events);
-                } else {
-                    state.storage.access_hidden = page.hidden;
-                    state.storage.access_events = Some(page.events);
-                    state.storage.access_cursor = 0;
-                    state.storage.access_view_top.set(0);
-                }
-            }
-            // Keep the rows on screen — see `KeyVaultAccessLoaded`.
-            Err(e) if append => {
-                state.set_status(format!("couldn't load older rows: {e}"));
-            }
-            Err(e) => state.storage.access_error = Some(e),
+    if generation != log(state).generation {
+        return;
+    }
+    // Callers that are directory object ids resolve to display names via
+    // Graph — best-effort, cached, deduped like the SQL audit roll-up's
+    // resolution.
+    for id in result
+        .iter()
+        .flat_map(|page| &page.events)
+        .filter_map(E::directory_id)
+    {
+        if state.principals.by_id.contains_key(&id)
+            || state.principals.failed.contains(&id)
+            || state.principals.pending.contains(&id)
+        {
+            continue;
         }
+        state.principals.pending.insert(id.clone());
+        spawn_resolve_principal(auth.clone(), id, tx.clone());
+    }
+    if let Some(status) = log(state).land_page(generation, append, result) {
+        state.set_status(status);
     }
 }
 
-/// Spawn the *older-than* storage access page for the scroll-past-bottom fetch —
-/// see [`fetch_older_key_vault_access`].
+/// Spawn the *older-than* storage access page for the scroll-past-bottom fetch.
 fn fetch_older_storage_access(
     state: &mut AppState,
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    let c = &state.storage;
-    if c.access_pending || c.access_loading_more || !c.access_truncated {
-        return;
-    }
-    let Some(account) = c.selected_account.clone() else {
+    let Some(account) = state.storage.selected_account.clone() else {
         return;
     };
-    let Some(oldest) = c
-        .access_events
-        .as_ref()
-        .and_then(|e| e.last())
-        .map(|e| e.ts)
-    else {
+    let log = &mut state.storage.access;
+    let Some(oldest) = log.begin_older_page() else {
         return;
     };
-    state.storage.access_loading_more = true;
     spawn_load_storage_access(
         auth.clone(),
         account,
-        state.storage.access_window.clone(),
-        state.storage.access_scope.clone(),
-        state.storage.access_exclude_self,
+        log.window.clone(),
+        log.scope.clone(),
+        log.exclude_self,
         Some(oldest),
         /* append */ true,
-        state.storage.access_generation,
+        log.generation,
         tx.clone(),
     );
 }
@@ -7469,18 +7456,11 @@ fn spawn_load_registries(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::RegistriesLoaded {
-            scope,
-            result: Ok(crate::azure::demo::registries(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::registries::list_registries(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistriesLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::RegistriesLoaded { scope, result }
     });
 }
 
@@ -7489,22 +7469,15 @@ fn spawn_load_repositories(
     registry: crate::azure::registries::Registry,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::RegistryRepositoriesLoaded {
-            registry_id: registry.id.clone(),
-            result: Ok(crate::azure::demo::repositories(&registry)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let registry_id = registry.id.clone();
         let result = crate::azure::registries::list_repositories(&auth, &registry)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryRepositoriesLoaded {
+            .map_err(err_string);
+        AppEvent::RegistryRepositoriesLoaded {
             registry_id,
             result,
-        });
+        }
     });
 }
 
@@ -7514,18 +7487,12 @@ fn spawn_load_tags(
     repository: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let key = crate::ui::state::RegistryCache::tags_key(&registry.id, &repository);
-        let result = Ok(crate::azure::demo::tags(&repository));
-        let _ = tx.send(AppEvent::RegistryTagsLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let key = crate::ui::state::RegistryCache::tags_key(&registry.id, &repository);
         let result = crate::azure::registries::list_tags(&auth, &registry, &repository)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryTagsLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::RegistryTagsLoaded { key, result }
     });
 }
 
@@ -7544,20 +7511,7 @@ fn spawn_load_registry_access(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let mut page =
-            crate::azure::demo::registry_access(&window, repository.as_deref(), exclude_self);
-        if let Some(before) = before {
-            page.events.retain(|e| e.ts < before);
-        }
-        let _ = tx.send(AppEvent::RegistryAccessLoaded {
-            generation,
-            append,
-            result: Ok(page),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::registry_logs::fetch(
             &auth,
             &registry,
@@ -7567,105 +7521,37 @@ fn spawn_load_registry_access(
             before,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryAccessLoaded {
+        .map_err(err_string);
+        AppEvent::RegistryAccessLoaded {
             generation,
             append,
             result,
-        });
+        }
     });
 }
 
-/// Land one registry access-log page (see `AppEvent::RegistryAccessLoaded`).
-fn apply_registry_access_page(
-    state: &mut AppState,
-    auth: &AzureAuth,
-    tx: &UnboundedSender<AppEvent>,
-    generation: u64,
-    append: bool,
-    result: Result<crate::azure::registry_logs::AccessPage, String>,
-) {
-    // Same stale-scope rule as `KeyVaultAccessLoaded`.
-    if generation == state.registry.access_generation {
-        state.registry.access_pending = false;
-        state.registry.access_loading_more = false;
-        match result {
-            Ok(page) => {
-                // GUID-shaped identities (service principals,
-                // managed identities) resolve to directory names
-                // via Graph — best-effort, cached, deduped like
-                // the SQL audit roll-up's resolution.
-                for e in &page.events {
-                    let Some(id) = crate::azure::sql_audit::graph_candidate(&e.identity) else {
-                        continue;
-                    };
-                    if state.principals.by_id.contains_key(&id)
-                        || state.principals.failed.contains(&id)
-                        || state.principals.pending.contains(&id)
-                    {
-                        continue;
-                    }
-                    state.principals.pending.insert(id.clone());
-                    spawn_resolve_principal(auth.clone(), id, tx.clone());
-                }
-                state.registry.access_error = None;
-                state.registry.access_truncated = page.truncated;
-                if append {
-                    // Older-than page: extend, keep the cursor
-                    // where the user was scrolling.
-                    state
-                        .registry
-                        .access_events
-                        .get_or_insert_with(Vec::new)
-                        .extend(page.events);
-                } else {
-                    state.registry.access_hidden = page.hidden;
-                    state.registry.access_events = Some(page.events);
-                    state.registry.access_cursor = 0;
-                    state.registry.access_view_top.set(0);
-                }
-            }
-            // Keep the rows on screen — see `KeyVaultAccessLoaded`.
-            Err(e) if append => {
-                state.set_status(format!("couldn't load older rows: {e}"));
-            }
-            Err(e) => state.registry.access_error = Some(e),
-        }
-    }
-}
-
-/// Spawn the *older-than* registry access page for the scroll-past-bottom fetch —
-/// see [`fetch_older_key_vault_access`].
+/// Spawn the *older-than* registry access page for the scroll-past-bottom fetch.
 fn fetch_older_registry_access(
     state: &mut AppState,
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    let c = &state.registry;
-    if c.access_pending || c.access_loading_more || !c.access_truncated {
-        return;
-    }
-    let Some(registry) = c.selected_registry.clone() else {
+    let Some(registry) = state.registry.selected_registry.clone() else {
         return;
     };
-    let Some(oldest) = c
-        .access_events
-        .as_ref()
-        .and_then(|e| e.last())
-        .map(|e| e.ts)
-    else {
+    let log = &mut state.registry.access;
+    let Some(oldest) = log.begin_older_page() else {
         return;
     };
-    state.registry.access_loading_more = true;
     spawn_load_registry_access(
         auth.clone(),
         registry,
-        state.registry.access_window.clone(),
-        state.registry.access_scope.clone(),
-        state.registry.access_exclude_self,
+        log.window.clone(),
+        log.scope.clone(),
+        log.exclude_self,
         Some(oldest),
         /* append */ true,
-        state.registry.access_generation,
+        log.generation,
         tx.clone(),
     );
 }
@@ -7681,18 +7567,11 @@ fn spawn_load_registry_access_metrics(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::RegistryAccessMetricsLoaded {
-            generation,
-            result: Ok(crate::azure::demo::registry_activity(&window)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::registry_metrics::fetch(&auth, &registry, &window)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryAccessMetricsLoaded { generation, result });
+            .map_err(err_string);
+        AppEvent::RegistryAccessMetricsLoaded { generation, result }
     });
 }
 
@@ -7741,25 +7620,17 @@ fn spawn_load_registry_pull_total(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::RegistryPullTotalLoaded {
-            registry_id: registry.id.clone(),
-            generation,
-            result: Ok(crate::azure::demo::registry_activity(&window).pull_total()),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let registry_id = registry.id.clone();
         let result = crate::azure::registry_metrics::fetch(&auth, &registry, &window)
             .await
             .map(|a| a.pull_total())
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryPullTotalLoaded {
+            .map_err(err_string);
+        AppEvent::RegistryPullTotalLoaded {
             registry_id,
             generation,
             result,
-        });
+        }
     });
 }
 
@@ -7771,24 +7642,16 @@ fn spawn_load_registry_repo_activity(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::RegistryRepoActivityLoaded {
-            registry_id: registry.id.clone(),
-            generation,
-            result: Ok(crate::azure::demo::registry_repo_activity(&window)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let registry_id = registry.id.clone();
         let result = crate::azure::registry_logs::fetch_repo_activity(&auth, &registry, &window)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::RegistryRepoActivityLoaded {
+            .map_err(err_string);
+        AppEvent::RegistryRepoActivityLoaded {
             registry_id,
             generation,
             result,
-        });
+        }
     });
 }
 
@@ -7798,18 +7661,11 @@ fn spawn_load_sql_resources(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlResourcesLoaded {
-            scope,
-            result: Ok(crate::azure::demo::sql_resources(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::sql::list_sql_resources(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlResourcesLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::SqlResourcesLoaded { scope, result }
     });
 }
 
@@ -7819,23 +7675,15 @@ fn spawn_load_sql_metrics(
     range: TimeRange,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlMetricsLoaded {
-            resource_id: resource_id.clone(),
-            range,
-            result: Ok(crate::azure::demo::sql_metrics(&resource_id, range)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::sql::fetch_metrics(&auth, &resource_id, range)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlMetricsLoaded {
+            .map_err(err_string);
+        AppEvent::SqlMetricsLoaded {
             resource_id,
             range,
             result,
-        });
+        }
     });
 }
 
@@ -7845,18 +7693,11 @@ fn spawn_load_logic_apps(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::LogicAppsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::logic_apps(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::logic_apps::list_workflows(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::LogicAppsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::LogicAppsLoaded { scope, result }
     });
 }
 
@@ -7865,22 +7706,15 @@ fn spawn_load_logic_app_runs(
     workflow: crate::azure::logic_apps::LogicApp,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::LogicAppRunsLoaded {
-            workflow_id: workflow.id.clone(),
-            result: Ok(crate::azure::demo::logic_app_runs(&workflow)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let workflow_id = workflow.id.clone();
         let result = crate::azure::logic_apps::list_runs(&auth, &workflow)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::LogicAppRunsLoaded {
+            .map_err(err_string);
+        AppEvent::LogicAppRunsLoaded {
             workflow_id,
             result,
-        });
+        }
     });
 }
 
@@ -7889,22 +7723,15 @@ fn spawn_load_logic_app_trigger_history(
     workflow: crate::azure::logic_apps::LogicApp,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::LogicAppTriggerHistoryLoaded {
-            workflow_id: workflow.id.clone(),
-            result: Ok(crate::azure::demo::logic_app_trigger_history(&workflow)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let workflow_id = workflow.id.clone();
         let result = crate::azure::logic_apps::list_trigger_history(&auth, &workflow)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::LogicAppTriggerHistoryLoaded {
+            .map_err(err_string);
+        AppEvent::LogicAppTriggerHistoryLoaded {
             workflow_id,
             result,
-        });
+        }
     });
 }
 
@@ -7915,18 +7742,11 @@ fn spawn_load_logic_app_actions(
     tx: UnboundedSender<AppEvent>,
 ) {
     let key = crate::ui::state::LogicAppsCache::actions_key(&workflow.id, &run_name);
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::LogicAppActionsLoaded {
-            key,
-            result: Ok(crate::azure::demo::logic_app_actions(&run_name)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::logic_apps::list_run_actions(&auth, &workflow, &run_name)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::LogicAppActionsLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::LogicAppActionsLoaded { key, result }
     });
 }
 
@@ -7963,18 +7783,11 @@ fn spawn_load_cosmos_accounts(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::CosmosAccountsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::cosmos_accounts(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::cosmos::list_accounts(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::CosmosAccountsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::CosmosAccountsLoaded { scope, result }
     });
 }
 
@@ -7983,19 +7796,12 @@ fn spawn_load_cosmos_databases(
     account: crate::azure::cosmos::CosmosAccount,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::CosmosDatabasesLoaded {
-            account_id: account.id.clone(),
-            result: Ok(crate::azure::demo::cosmos_databases(&account)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let account_id = account.id.clone();
         let result = crate::azure::cosmos::list_databases(&auth, &account)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::CosmosDatabasesLoaded { account_id, result });
+            .map_err(err_string);
+        AppEvent::CosmosDatabasesLoaded { account_id, result }
     });
 }
 
@@ -8005,18 +7811,12 @@ fn spawn_load_cosmos_containers(
     db: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let key = crate::ui::state::CosmosCache::containers_key(&account.id, &db);
-        let result = Ok(crate::azure::demo::cosmos_containers(&account, &db));
-        let _ = tx.send(AppEvent::CosmosContainersLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let key = crate::ui::state::CosmosCache::containers_key(&account.id, &db);
         let result = crate::azure::cosmos::list_containers(&auth, &account, &db)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::CosmosContainersLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::CosmosContainersLoaded { key, result }
     });
 }
 
@@ -8030,28 +7830,16 @@ fn spawn_load_cosmos_items(
     tx: UnboundedSender<AppEvent>,
 ) {
     let key = crate::ui::state::CosmosCache::items_key(&account.id, &db, &coll);
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::cosmos_items(
-            &coll,
-            from_token.as_deref(),
-        ));
-        let _ = tx.send(AppEvent::CosmosItemsLoaded {
-            key,
-            from_token,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result =
             crate::azure::cosmos::query_items(&auth, &account, &db, &coll, from_token.as_deref())
                 .await
-                .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::CosmosItemsLoaded {
+                .map_err(err_string);
+        AppEvent::CosmosItemsLoaded {
             key,
             from_token,
             result,
-        });
+        }
     });
 }
 
@@ -8063,16 +7851,11 @@ fn spawn_load_cosmos_item_count(
     tx: UnboundedSender<AppEvent>,
 ) {
     let key = crate::ui::state::CosmosCache::items_key(&account.id, &db, &coll);
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::cosmos_item_count(&coll));
-        let _ = tx.send(AppEvent::CosmosItemCountLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::cosmos::count_items(&auth, &account, &db, &coll)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::CosmosItemCountLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::CosmosItemCountLoaded { key, result }
     });
 }
 
@@ -8082,18 +7865,11 @@ fn spawn_load_key_vaults(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::KeyVaultsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::key_vaults(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::key_vault::list_vaults(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::KeyVaultsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::KeyVaultsLoaded { scope, result }
     });
 }
 
@@ -8103,18 +7879,12 @@ fn spawn_load_key_vault_items(
     kind: crate::azure::key_vault::ItemKind,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let key = crate::ui::state::KeyVaultCache::items_key(&vault.id, kind);
-        let result = Ok(crate::azure::demo::key_vault_items(kind));
-        let _ = tx.send(AppEvent::KeyVaultItemsLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let key = crate::ui::state::KeyVaultCache::items_key(&vault.id, kind);
         let result = crate::azure::key_vault::list_items(&auth, &vault, kind)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::KeyVaultItemsLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::KeyVaultItemsLoaded { key, result }
     });
 }
 
@@ -8134,19 +7904,7 @@ fn spawn_load_key_vault_access(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let mut page = crate::azure::demo::key_vault_access(&window, scope.as_ref(), exclude_self);
-        if let Some(before) = before {
-            page.events.retain(|e| e.ts < before);
-        }
-        let _ = tx.send(AppEvent::KeyVaultAccessLoaded {
-            generation,
-            append,
-            result: Ok(page),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::key_vault_logs::fetch(
             &auth,
             &vault,
@@ -8156,132 +7914,47 @@ fn spawn_load_key_vault_access(
             before,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::KeyVaultAccessLoaded {
+        .map_err(err_string);
+        AppEvent::KeyVaultAccessLoaded {
             generation,
             append,
             result,
-        });
+        }
     });
 }
 
-/// Land one Key Vault access-log page (see `AppEvent::KeyVaultAccessLoaded`).
-fn apply_key_vault_access_page(
-    state: &mut AppState,
-    auth: &AzureAuth,
-    tx: &UnboundedSender<AppEvent>,
-    generation: u64,
-    append: bool,
-    result: Result<crate::azure::key_vault_logs::AccessPage, String>,
-) {
-    // A page fetched under an older query scope (window / item /
-    // exclude-me changed while it was in flight) no longer
-    // describes what the header claims — drop it; the fetch for
-    // the current generation owns the pending flag.
-    if generation == state.key_vault.access_generation {
-        state.key_vault.access_pending = false;
-        state.key_vault.access_loading_more = false;
-        match result {
-            Ok(page) => {
-                // App callers carry only the appId GUID claim —
-                // resolve to directory names via Graph, best-effort,
-                // cached and deduped like the storage access log.
-                for e in &page.events {
-                    if e.caller_kind != crate::azure::key_vault_logs::CallerKind::App {
-                        continue;
-                    }
-                    let Some(id) = crate::azure::sql_audit::graph_candidate(&e.caller) else {
-                        continue;
-                    };
-                    if state.principals.by_id.contains_key(&id)
-                        || state.principals.failed.contains(&id)
-                        || state.principals.pending.contains(&id)
-                    {
-                        continue;
-                    }
-                    state.principals.pending.insert(id.clone());
-                    spawn_resolve_principal(auth.clone(), id, tx.clone());
-                }
-                state.key_vault.access_error = None;
-                state.key_vault.access_truncated = page.truncated;
-                if append {
-                    // Older-than page: extend, keep the cursor
-                    // where the user was scrolling.
-                    state
-                        .key_vault
-                        .access_events
-                        .get_or_insert_with(Vec::new)
-                        .extend(page.events);
-                } else {
-                    state.key_vault.access_hidden = page.hidden;
-                    state.key_vault.access_events = Some(page.events);
-                    state.key_vault.access_cursor = 0;
-                    state.key_vault.access_view_top.set(0);
-                }
-            }
-            // A failed older page must not blank the rows already
-            // on screen (the body renders `access_error` instead
-            // of the table) — surface it as a status hint; the
-            // next push past the bottom retries.
-            Err(e) if append => {
-                state.set_status(format!("couldn't load older rows: {e}"));
-            }
-            Err(e) => state.key_vault.access_error = Some(e),
-        }
-    }
-}
-
-/// Spawn the *older-than* KV access page for the scroll-past-bottom fetch:
-/// same query scope as the loaded buffer, `before` pinned to its oldest row.
-/// Runs under the current generation (no bump — it extends, not replaces, the
-/// buffer; any scope change bumps and orphans it).
+/// Spawn the *older-than* key vault access page for the scroll-past-bottom fetch.
 fn fetch_older_key_vault_access(
     state: &mut AppState,
     auth: &AzureAuth,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    let kv = &state.key_vault;
-    if kv.access_pending || kv.access_loading_more || !kv.access_truncated {
-        return;
-    }
-    let Some(vault) = kv.selected_vault.clone() else {
+    let Some(vault) = state.key_vault.selected_vault.clone() else {
         return;
     };
-    let Some(oldest) = kv
-        .access_events
-        .as_ref()
-        .and_then(|e| e.last())
-        .map(|e| e.ts)
-    else {
+    let log = &mut state.key_vault.access;
+    let Some(oldest) = log.begin_older_page() else {
         return;
     };
-    state.key_vault.access_loading_more = true;
     spawn_load_key_vault_access(
         auth.clone(),
         vault,
-        state.key_vault.access_window.clone(),
-        state.key_vault.access_scope.clone(),
-        state.key_vault.access_exclude_self,
+        log.window.clone(),
+        log.scope.clone(),
+        log.exclude_self,
         Some(oldest),
         /* append */ true,
-        state.key_vault.access_generation,
+        log.generation,
         tx.clone(),
     );
 }
 
 fn spawn_load_app_registrations(auth: AzureAuth, scope: u64, tx: UnboundedSender<AppEvent>) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::AppRegistrationsLoaded {
-            scope,
-            result: Ok(crate::azure::demo::app_registrations()),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::app_registrations::list_app_registrations(&auth)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::AppRegistrationsLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::AppRegistrationsLoaded { scope, result }
     });
 }
 
@@ -8296,23 +7969,12 @@ fn spawn_load_app_registration_sign_ins(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::AppRegistrationSignInsLoaded {
-            generation,
-            result: Ok(crate::azure::demo::app_registration_sign_ins(
-                &app.app_id,
-                &window,
-                exclude_self,
-            )),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result =
             crate::azure::app_registration_logs::fetch(&auth, &app.app_id, &window, exclude_self)
                 .await
-                .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::AppRegistrationSignInsLoaded { generation, result });
+                .map_err(err_string);
+        AppEvent::AppRegistrationSignInsLoaded { generation, result }
     });
 }
 
@@ -8326,18 +7988,11 @@ fn spawn_load_sql_audit_principals(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlAuditPrincipalsLoaded {
-            generation,
-            result: Ok(crate::azure::demo::sql_audit_principals(&window, &target)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::sql_audit::fetch_principals(&auth, &target, &window)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlAuditPrincipalsLoaded { generation, result });
+            .map_err(err_string);
+        AppEvent::SqlAuditPrincipalsLoaded { generation, result }
     });
 }
 
@@ -8356,19 +8011,7 @@ fn spawn_load_sql_audit_events(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlAuditEventsLoaded {
-            generation,
-            append,
-            result: Ok(crate::azure::demo::sql_audit_events(
-                &window,
-                &principal,
-                errors_only,
-            )),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::sql_audit::fetch_events(
             &auth,
             &target,
@@ -8378,12 +8021,12 @@ fn spawn_load_sql_audit_events(
             before,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlAuditEventsLoaded {
+        .map_err(err_string);
+        AppEvent::SqlAuditEventsLoaded {
             generation,
             append,
             result,
-        });
+        }
     });
 }
 
@@ -8398,18 +8041,17 @@ fn spawn_load_sql_audit_db_users(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlAuditDbUsersLoaded {
-            generation,
-            result: Ok(crate::azure::demo::sql_db_users()),
-        });
-        return;
-    }
-    tokio::spawn(async move {
-        let result = crate::azure::sql_tds::fetch_db_users(&auth, &server, &database, enabled)
-            .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlAuditDbUsersLoaded { generation, result });
+    spawn_event(auth, tx, |auth| async move {
+        // The demo tenant has no socket to open, so it answers here rather
+        // than behind `sql_tds`'s fail-closed flag check.
+        let result = if auth.is_demo() {
+            Ok(crate::azure::demo::sql_db_users())
+        } else {
+            crate::azure::sql_tds::fetch_db_users(&auth, &server, &database, enabled)
+                .await
+                .map_err(err_string)
+        };
+        AppEvent::SqlAuditDbUsersLoaded { generation, result }
     });
 }
 
@@ -8421,23 +8063,21 @@ fn spawn_load_sql_sessions(
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::SqlSessionsLoaded {
-            generation,
-            result: Ok(crate::azure::demo::sql_sessions()),
-        });
-        return;
-    }
-    tokio::spawn(async move {
-        let result = crate::azure::sql_tds::fetch_sessions(
-            &auth,
-            &target.server,
-            target.database.as_deref(),
-            enabled,
-        )
-        .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::SqlSessionsLoaded { generation, result });
+    spawn_event(auth, tx, |auth| async move {
+        // Demo answers here — see `spawn_load_sql_audit_db_users`.
+        let result = if auth.is_demo() {
+            Ok(crate::azure::demo::sql_sessions())
+        } else {
+            crate::azure::sql_tds::fetch_sessions(
+                &auth,
+                &target.server,
+                target.database.as_deref(),
+                enabled,
+            )
+            .await
+            .map_err(err_string)
+        };
+        AppEvent::SqlSessionsLoaded { generation, result }
     });
 }
 
@@ -8450,24 +8090,15 @@ fn spawn_load_key_vault_secret_value(
     name: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let result = Ok(crate::azure::demo::key_vault_secret_value(&name));
-        let _ = tx.send(AppEvent::KeyVaultSecretValueLoaded {
-            vault_id: vault.id,
-            name,
-            result,
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::key_vault::get_secret_value(&auth, &vault, &name)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::KeyVaultSecretValueLoaded {
+            .map_err(err_string);
+        AppEvent::KeyVaultSecretValueLoaded {
             vault_id: vault.id,
             name,
             result,
-        });
+        }
     });
 }
 
@@ -8477,18 +8108,11 @@ fn spawn_load_sb_namespaces(
     sub_ids: Vec<String>,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::ServiceBusNamespacesLoaded {
-            scope,
-            result: Ok(crate::azure::demo::sb_namespaces(&sub_ids)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let result = crate::azure::service_bus::list_namespaces(&auth, &sub_ids)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ServiceBusNamespacesLoaded { scope, result });
+            .map_err(err_string);
+        AppEvent::ServiceBusNamespacesLoaded { scope, result }
     });
 }
 
@@ -8497,22 +8121,15 @@ fn spawn_load_sb_queues(
     namespace: crate::azure::service_bus::ServiceBusNamespace,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::ServiceBusQueuesLoaded {
-            namespace_id: namespace.id.clone(),
-            result: Ok(crate::azure::demo::sb_queues(&namespace)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let namespace_id = namespace.id.clone();
         let result = crate::azure::service_bus::list_queues(&auth, &namespace)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ServiceBusQueuesLoaded {
+            .map_err(err_string);
+        AppEvent::ServiceBusQueuesLoaded {
             namespace_id,
             result,
-        });
+        }
     });
 }
 
@@ -8521,22 +8138,15 @@ fn spawn_load_sb_topics(
     namespace: crate::azure::service_bus::ServiceBusNamespace,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::ServiceBusTopicsLoaded {
-            namespace_id: namespace.id.clone(),
-            result: Ok(crate::azure::demo::sb_topics(&namespace)),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let namespace_id = namespace.id.clone();
         let result = crate::azure::service_bus::list_topics(&auth, &namespace)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ServiceBusTopicsLoaded {
+            .map_err(err_string);
+        AppEvent::ServiceBusTopicsLoaded {
             namespace_id,
             result,
-        });
+        }
     });
 }
 
@@ -8546,18 +8156,12 @@ fn spawn_load_sb_subscriptions(
     topic: String,
     tx: UnboundedSender<AppEvent>,
 ) {
-    if auth.is_demo() {
-        let key = crate::ui::state::ServiceBusCache::subscriptions_key(&namespace.id, &topic);
-        let result = Ok(crate::azure::demo::sb_subscriptions(&namespace, &topic));
-        let _ = tx.send(AppEvent::ServiceBusSubscriptionsLoaded { key, result });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let key = crate::ui::state::ServiceBusCache::subscriptions_key(&namespace.id, &topic);
         let result = crate::azure::service_bus::list_subscriptions(&auth, &namespace, &topic)
             .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::ServiceBusSubscriptionsLoaded { key, result });
+            .map_err(err_string);
+        AppEvent::ServiceBusSubscriptionsLoaded { key, result }
     });
 }
 
@@ -8657,47 +8261,35 @@ fn spawn_load_logs(
     range: TimeRange,
     errors_only: bool,
     hide_health: bool,
+    search: Option<String>,
     older_than: Option<chrono::DateTime<chrono::Utc>>,
     around: Option<chrono::DateTime<chrono::Utc>>,
     generation: u64,
     tx: UnboundedSender<AppEvent>,
 ) {
     let append = older_than.is_some();
-    if auth.is_demo() {
-        let _ = tx.send(AppEvent::LogsLoaded {
-            resource_id: resource.id.clone(),
-            append,
-            generation,
-            result: Ok(crate::azure::demo::logs(
-                &resource,
-                range,
-                errors_only,
-                hide_health,
-                older_than,
-                around,
-            )),
-        });
-        return;
-    }
-    tokio::spawn(async move {
+    spawn_event(auth, tx, |auth| async move {
         let resource_id = resource.id.clone();
         let result = crate::azure::logs::fetch(
             &auth,
             &resource,
             range,
-            errors_only,
-            hide_health,
+            crate::azure::logs::LogFilters {
+                errors_only,
+                hide_health,
+                search: search.as_deref(),
+            },
             older_than,
             around,
         )
         .await
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(AppEvent::LogsLoaded {
+        .map_err(err_string);
+        AppEvent::LogsLoaded {
             resource_id,
             generation,
             append,
             result,
-        });
+        }
     });
 }
 
@@ -11164,9 +10756,9 @@ mod tests {
             result: "OK".into(),
             mirid: None,
         };
-        state.key_vault.access_events = Some(vec![row(1), row(2)]);
-        state.key_vault.access_truncated = true;
-        state.key_vault.access_cursor = 1;
+        state.key_vault.access.events = Some(vec![row(1), row(2)]);
+        state.key_vault.access.truncated = true;
+        state.key_vault.access.cursor = 1;
         state
     }
 
@@ -11183,7 +10775,15 @@ mod tests {
                 result,
             } = rx.try_recv().expect("access event")
             {
-                return apply_key_vault_access_page(state, auth, tx, generation, append, result);
+                return apply_access_page(
+                    state,
+                    auth,
+                    tx,
+                    |s| &mut s.key_vault.access,
+                    generation,
+                    append,
+                    result,
+                );
             }
         }
     }
@@ -11193,21 +10793,21 @@ mod tests {
         let auth = AzureAuth::demo();
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
         let mut state = kv_access_state();
-        let oldest = state.key_vault.access_events.as_ref().unwrap()[1].ts;
+        let oldest = state.key_vault.access.events.as_ref().unwrap()[1].ts;
 
         fetch_older_key_vault_access(&mut state, &auth, &tx);
-        assert!(state.key_vault.access_loading_more);
+        assert!(state.key_vault.access.loading_more);
         recv_kv_access_page(&mut state, &auth, &tx, &mut rx);
 
-        let rows = state.key_vault.access_events.as_ref().unwrap();
+        let rows = state.key_vault.access.events.as_ref().unwrap();
         assert!(rows.len() > 2, "older page appended");
         assert!(
             rows[2..].iter().all(|e| e.ts < oldest),
             "only rows older than the cursor are appended"
         );
-        assert_eq!(state.key_vault.access_cursor, 1, "cursor stays put");
-        assert!(!state.key_vault.access_loading_more);
-        assert!(state.key_vault.access_error.is_none());
+        assert_eq!(state.key_vault.access.cursor, 1, "cursor stays put");
+        assert!(!state.key_vault.access.loading_more);
+        assert!(state.key_vault.access.error.is_none());
     }
 
     #[test]
@@ -11216,17 +10816,17 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
         let mut state = kv_access_state();
 
-        state.key_vault.access_truncated = false;
+        state.key_vault.access.truncated = false;
         fetch_older_key_vault_access(&mut state, &auth, &tx);
         assert!(rx.try_recv().is_err(), "window exhausted: nothing to fetch");
 
-        state.key_vault.access_truncated = true;
-        state.key_vault.access_pending = true;
+        state.key_vault.access.truncated = true;
+        state.key_vault.access.pending = true;
         fetch_older_key_vault_access(&mut state, &auth, &tx);
         assert!(rx.try_recv().is_err(), "a full refresh is in flight");
 
-        state.key_vault.access_pending = false;
-        state.key_vault.access_loading_more = true;
+        state.key_vault.access.pending = false;
+        state.key_vault.access.loading_more = true;
         fetch_older_key_vault_access(&mut state, &auth, &tx);
         assert!(rx.try_recv().is_err(), "an older page is already in flight");
     }
@@ -11239,9 +10839,9 @@ mod tests {
 
         fetch_older_key_vault_access(&mut state, &auth, &tx);
         // The query scope changed (window / exclude-me) while it was in flight.
-        state.key_vault.access_generation = state.key_vault.access_generation.wrapping_add(1);
+        state.key_vault.access.generation = state.key_vault.access.generation.wrapping_add(1);
         recv_kv_access_page(&mut state, &auth, &tx, &mut rx);
-        assert_eq!(state.key_vault.access_events.as_ref().unwrap().len(), 2);
+        assert_eq!(state.key_vault.access.events.as_ref().unwrap().len(), 2);
     }
 
     #[test]
@@ -11249,20 +10849,21 @@ mod tests {
         let auth = AzureAuth::demo();
         let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
         let mut state = kv_access_state();
-        state.key_vault.access_loading_more = true;
-        let generation = state.key_vault.access_generation;
+        state.key_vault.access.loading_more = true;
+        let generation = state.key_vault.access.generation;
 
-        apply_key_vault_access_page(
+        apply_access_page(
             &mut state,
             &auth,
             &tx,
+            |s| &mut s.key_vault.access,
             generation,
             /* append */ true,
             Err("throttled".into()),
         );
-        assert_eq!(state.key_vault.access_events.as_ref().unwrap().len(), 2);
+        assert_eq!(state.key_vault.access.events.as_ref().unwrap().len(), 2);
         assert!(
-            state.key_vault.access_error.is_none(),
+            state.key_vault.access.error.is_none(),
             "an error would replace the table"
         );
         assert!(state
@@ -11271,10 +10872,10 @@ mod tests {
             .unwrap()
             .contains("throttled"));
         assert!(
-            state.key_vault.access_truncated,
+            state.key_vault.access.truncated,
             "next push past the bottom retries"
         );
-        assert!(!state.key_vault.access_loading_more);
+        assert!(!state.key_vault.access.loading_more);
     }
 
     #[test]
@@ -11288,12 +10889,12 @@ mod tests {
         let mut first = crate::azure::demo::storage_access(&Default::default(), None, false).events;
         first.truncate(2);
         let oldest = first[1].ts;
-        state.storage.access_events = Some(first);
-        state.storage.access_truncated = true;
-        state.storage.access_cursor = 1;
+        state.storage.access.events = Some(first);
+        state.storage.access.truncated = true;
+        state.storage.access.cursor = 1;
 
         fetch_older_storage_access(&mut state, &auth, &tx);
-        assert!(state.storage.access_loading_more);
+        assert!(state.storage.access.loading_more);
         let (generation, append, result) = loop {
             if let AppEvent::StorageAccessLoaded {
                 generation,
@@ -11305,20 +10906,36 @@ mod tests {
             }
         };
         assert!(append);
-        apply_storage_access_page(&mut state, &auth, &tx, generation, append, result);
+        apply_access_page(
+            &mut state,
+            &auth,
+            &tx,
+            |s| &mut s.storage.access,
+            generation,
+            append,
+            result,
+        );
 
-        let rows = state.storage.access_events.as_ref().unwrap();
+        let rows = state.storage.access.events.as_ref().unwrap();
         assert!(rows.len() > 2, "older page appended");
         assert!(rows[2..].iter().all(|e| e.ts < oldest));
-        assert_eq!(state.storage.access_cursor, 1, "cursor stays put");
-        assert!(!state.storage.access_loading_more);
+        assert_eq!(state.storage.access.cursor, 1, "cursor stays put");
+        assert!(!state.storage.access.loading_more);
 
         // A failed older page keeps the rows and says so in the status line.
         let len = rows.len();
-        let generation = state.storage.access_generation;
-        apply_storage_access_page(&mut state, &auth, &tx, generation, true, Err("boom".into()));
-        assert_eq!(state.storage.access_events.as_ref().unwrap().len(), len);
-        assert!(state.storage.access_error.is_none());
+        let generation = state.storage.access.generation;
+        apply_access_page(
+            &mut state,
+            &auth,
+            &tx,
+            |s| &mut s.storage.access,
+            generation,
+            true,
+            Err("boom".into()),
+        );
+        assert_eq!(state.storage.access.events.as_ref().unwrap().len(), len);
+        assert!(state.storage.access.error.is_none());
     }
 
     #[test]
@@ -11333,12 +10950,12 @@ mod tests {
             crate::azure::demo::registry_access(&Default::default(), None, false).events;
         first.truncate(2);
         let oldest = first[1].ts;
-        state.registry.access_events = Some(first);
-        state.registry.access_truncated = true;
-        state.registry.access_cursor = 1;
+        state.registry.access.events = Some(first);
+        state.registry.access.truncated = true;
+        state.registry.access.cursor = 1;
 
         fetch_older_registry_access(&mut state, &auth, &tx);
-        assert!(state.registry.access_loading_more);
+        assert!(state.registry.access.loading_more);
         let (generation, append, result) = loop {
             if let AppEvent::RegistryAccessLoaded {
                 generation,
@@ -11350,20 +10967,36 @@ mod tests {
             }
         };
         assert!(append);
-        apply_registry_access_page(&mut state, &auth, &tx, generation, append, result);
+        apply_access_page(
+            &mut state,
+            &auth,
+            &tx,
+            |s| &mut s.registry.access,
+            generation,
+            append,
+            result,
+        );
 
-        let rows = state.registry.access_events.as_ref().unwrap();
+        let rows = state.registry.access.events.as_ref().unwrap();
         assert!(rows.len() > 2, "older page appended");
         assert!(rows[2..].iter().all(|e| e.ts < oldest));
-        assert_eq!(state.registry.access_cursor, 1, "cursor stays put");
-        assert!(!state.registry.access_loading_more);
+        assert_eq!(state.registry.access.cursor, 1, "cursor stays put");
+        assert!(!state.registry.access.loading_more);
 
         // A failed older page keeps the rows and says so in the status line.
         let len = rows.len();
-        let generation = state.registry.access_generation;
-        apply_registry_access_page(&mut state, &auth, &tx, generation, true, Err("boom".into()));
-        assert_eq!(state.registry.access_events.as_ref().unwrap().len(), len);
-        assert!(state.registry.access_error.is_none());
+        let generation = state.registry.access.generation;
+        apply_access_page(
+            &mut state,
+            &auth,
+            &tx,
+            |s| &mut s.registry.access,
+            generation,
+            true,
+            Err("boom".into()),
+        );
+        assert_eq!(state.registry.access.events.as_ref().unwrap().len(), len);
+        assert!(state.registry.access.error.is_none());
     }
 
     /// Feed one key through the same three steps as the event loop: focused
@@ -11672,5 +11305,206 @@ mod tests {
         rig.state.rows.sync_view(rig.state.view);
         assert_eq!(rig.state.rows.selection(), None);
         assert!(rig.state.rows.query().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_in_the_logs_search_box_launches_a_filtered_server_fetch() {
+        let auth = AzureAuth::demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut input = InputState::default();
+        let (mut state, id) = state_with_log_resource();
+        state.view = View::Logs;
+        let resource = state.resources[0].clone();
+        let all =
+            crate::azure::demo::logs(&resource, state.logs.range, false, false, None, None, None)
+                .lines;
+        // A word from the oldest row: real text, matching only some rows.
+        let term: String = all
+            .last()
+            .unwrap()
+            .message
+            .split_whitespace()
+            .find(|w| w.len() >= 5 && w.chars().all(|c| c.is_ascii_alphanumeric()))
+            .expect("a plain word in the demo log message")
+            .to_string();
+        state.logs.by_resource.insert(id.clone(), all.clone());
+
+        // Type the query; Enter-less: commit with Ctrl-s. The chord must not
+        // be typed into the box as an `s`.
+        press(&mut state, &mut input, k('/'), &auth, &tx);
+        for c in term.chars() {
+            press(&mut state, &mut input, k(c), &auth, &tx);
+        }
+        assert!(rx.try_recv().is_err(), "typing alone must not query");
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        press(&mut state, &mut input, ctrl_s, &auth, &tx);
+        assert_eq!(state.logs.search_input.value(), term);
+        assert_eq!(state.logs.server_query.as_deref(), Some(term.as_str()));
+        assert!(state.logs.loading);
+
+        let Ok(AppEvent::LogsLoaded {
+            generation, result, ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected the forced refetch to land");
+        };
+        assert_eq!(generation, state.logs.generation, "not a stale fetch");
+        let lines = result.unwrap().lines;
+        assert!(
+            !lines.is_empty() && lines.len() < all.len(),
+            "{}",
+            lines.len()
+        );
+        let needle = term.to_lowercase();
+        assert!(lines.iter().all(|l| {
+            l.message.to_lowercase().contains(&needle)
+                || l.source.to_lowercase().contains(&needle)
+                || l.fields
+                    .iter()
+                    .any(|(_, v)| v.to_lowercase().contains(&needle))
+        }));
+
+        // Esc clears the filter and refetches the unfiltered feed.
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut state, &mut input, esc, &auth, &tx);
+        assert_eq!(state.view, View::Logs);
+        assert!(state.logs.server_query.is_none());
+        let Ok(AppEvent::LogsLoaded { result, .. }) = rx.try_recv() else {
+            panic!("expected the unfiltered refetch");
+        };
+        assert_eq!(result.unwrap().lines.len(), all.len());
+    }
+
+    /// Type `:<cmd>` + Enter through the palette path the event loop uses.
+    fn command(rig: &mut Rig, cmd: &str) -> String {
+        run_command(&mut rig.state, cmd);
+        rig.draw()
+    }
+
+    #[tokio::test]
+    async fn colon_number_jumps_to_that_line_in_tables_lists_logs_and_text() {
+        // Table view (shared row helper).
+        let subs: Vec<String> = crate::azure::demo::subscriptions()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let workflow = crate::azure::demo::logic_apps(&subs).remove(0);
+        let runs = crate::azure::demo::logic_app_runs(&workflow);
+        let mut state = fresh_state();
+        state.view = View::LogicAppRuns;
+        state
+            .logic_apps
+            .runs
+            .insert(workflow.id.clone(), runs.clone());
+        state.logic_apps.selected_workflow = Some(workflow);
+        let mut rig = Rig::new(state);
+        command(&mut rig, "37");
+        assert_eq!(rig.state.logic_apps.runs_cursor, 36);
+        command(&mut rig, "2");
+        assert_eq!(rig.state.logic_apps.runs_cursor, 1);
+        // Every int within the list works; anything else is refused in place.
+        command(&mut rig, &runs.len().to_string());
+        assert_eq!(rig.state.logic_apps.runs_cursor, runs.len() - 1);
+        command(&mut rig, &(runs.len() + 1).to_string());
+        assert_eq!(rig.state.logic_apps.runs_cursor, runs.len() - 1);
+        command(&mut rig, "0");
+        assert_eq!(rig.state.logic_apps.runs_cursor, runs.len() - 1);
+
+        // Logs table.
+        let (mut state, id) = state_with_log_resource();
+        state.view = View::Logs;
+        let lines: Vec<_> = (0..60).map(|i| log_line(i, &format!("m{i}"))).collect();
+        state.logs.by_resource.insert(id, lines);
+        let mut rig = Rig::new(state);
+        let screen = command(&mut rig, "52");
+        assert_eq!(rig.state.logs.scroll, 51);
+        assert!(!screen.contains("52 "), "numbers are off by default");
+        // `:set` uses vim's spellings; `:N` works with or without the gutter.
+        let screen = command(&mut rig, "set number");
+        assert!(rig.state.config.line_numbers);
+        assert!(screen.contains("52 "), "gutter should show the line number");
+        for (cmd, on) in [
+            ("set nonu", false),
+            ("set nu!", true),
+            ("set invnumber", false),
+            ("set nu", true),
+        ] {
+            command(&mut rig, cmd);
+            assert_eq!(rig.state.config.line_numbers, on, ":{cmd}");
+        }
+        command(&mut rig, "set nu?");
+        assert!(rig.state.config.line_numbers);
+        assert_eq!(rig.state.status_message.as_deref(), Some("  number"));
+        command(&mut rig, "set wrap");
+        assert_eq!(
+            rig.state.status_message.as_deref(),
+            Some("unknown option: wrap")
+        );
+        assert!(screen.contains("m51"), "line 52 should be on screen");
+
+        // Text view (shared pager): Enter on that log line, then `:2`.
+        rig.keys(&[ENTER]);
+        assert_eq!(rig.state.view, View::LogDetail);
+        command(&mut rig, "2");
+        assert_eq!(rig.state.logs.detail_pager.cursor(), 1);
+        command(&mut rig, "9999");
+        assert_eq!(rig.state.logs.detail_pager.cursor(), 1, "out of range");
+    }
+
+    #[tokio::test]
+    async fn scope_change_keeps_rows_until_the_new_page_lands_or_fails() {
+        let auth = AzureAuth::demo();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
+        let mut input = InputState::default();
+        let (mut state, id) = state_with_log_resource();
+        state.view = View::Logs;
+        let old: Vec<_> = (0..30).map(|i| log_line(i, &format!("old {i}"))).collect();
+        state.logs.by_resource.insert(id.clone(), old);
+        state.logs.scroll = 12;
+
+        // `e`: the fetch is launched, but the 30 old rows and the cursor stay.
+        press(&mut state, &mut input, k('e'), &auth, &tx);
+        assert!(state.logs.errors_only && state.logs.loading && state.logs.stale);
+        assert_eq!(state.logs.by_resource[&id].len(), 30);
+        assert_eq!(state.logs.scroll, 12);
+        let Ok(AppEvent::LogsLoaded {
+            generation, result, ..
+        }) = rx.try_recv()
+        else {
+            panic!("the refetch must have been launched");
+        };
+
+        // A page from a superseded scope must not clear the stale mark.
+        let stale_page = crate::azure::logs::LogsPage {
+            lines: vec![log_line(0, "superseded")],
+            has_more: false,
+            workspace_arm_id: None,
+        };
+        let landed = |state: &mut AppState, generation, result| {
+            // Same handling as the event loop's `LogsLoaded` arm.
+            apply_logs_loaded(state, &auth, &tx, id.clone(), false, generation, result);
+        };
+        landed(&mut state, generation.wrapping_sub(1), Ok(stale_page));
+        assert!(state.logs.stale && state.logs.by_resource[&id].len() == 30);
+
+        // The current page replaces the rows and re-homes the cursor.
+        let fresh = result.unwrap();
+        let n = fresh.lines.len();
+        landed(&mut state, generation, Ok(fresh));
+        assert!(!state.logs.stale && !state.logs.loading);
+        assert_eq!(state.logs.by_resource[&id].len(), n);
+        assert!(state.logs.scroll < n.max(1));
+
+        // A failed refetch drops the stale rows so the error is visible.
+        state
+            .logs
+            .by_resource
+            .insert(id.clone(), vec![log_line(0, "x")]);
+        press(&mut state, &mut input, k('e'), &auth, &tx);
+        let generation = state.logs.generation;
+        landed(&mut state, generation, Err("boom".into()));
+        assert!(!state.logs.stale);
+        assert!(!state.logs.by_resource.contains_key(&id));
+        assert_eq!(state.logs.last_error.as_deref(), Some("boom"));
     }
 }

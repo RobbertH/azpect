@@ -4,8 +4,6 @@
 //! Works as long as the resource has diagnostic settings forwarding to a
 //! workspace; we do not need to discover the workspace ID separately.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -321,15 +319,35 @@ pub struct LogsPage {
     pub workspace_arm_id: Option<String>,
 }
 
+/// The server-side filters a logs fetch runs under — everything here is
+/// spliced into the KQL, so it scopes pagination as well as the first page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogFilters<'a> {
+    pub errors_only: bool,
+    pub hide_health: bool,
+    /// Free-text filter; see [`with_text_filter`].
+    pub search: Option<&'a str>,
+}
+
 pub async fn fetch(
     auth: &AzureAuth,
     resource: &Resource,
     range: TimeRange,
-    errors_only: bool,
-    hide_health: bool,
+    filters: LogFilters<'_>,
     older_than: Option<DateTime<Utc>>,
     around: Option<DateTime<Utc>>,
 ) -> anyhow::Result<LogsPage> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::logs(
+            resource,
+            range,
+            filters.errors_only,
+            filters.hide_health,
+            filters.search,
+            older_than,
+            around,
+        ));
+    }
     if !supports_logs(resource.kind) {
         return Err(anyhow!(AzpectError::UnsupportedMetric(format!(
             "logs not supported for {:?}",
@@ -337,7 +355,16 @@ pub async fn fetch(
         ))));
     }
 
-    let kql = build_kql(resource, errors_only, hide_health, older_than)?;
+    let kql = build_kql(
+        resource,
+        filters.errors_only,
+        filters.hide_health,
+        older_than,
+    )?;
+    let kql = match filters.search {
+        Some(term) => with_text_filter(&kql, term),
+        None => kql,
+    };
     // A context jump fetches a tight window centered on one error's timestamp so
     // the surrounding INFO lines are actually in the buffer; otherwise use the
     // selected range's trailing window (newest rows back to `range`).
@@ -438,6 +465,35 @@ fn context_timespan(ts: DateTime<Utc>) -> String {
         start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     )
+}
+
+/// Narrow `kql` to rows containing `term` anywhere, server-side: splices a
+/// `| where * contains "…"` clause in before `| order by`, so the page budget
+/// (`take`) is spent on matching rows only — this is what lets a search reach
+/// rows that were never fetched.
+///
+/// `contains` (case-insensitive substring) rather than the term-indexed `has`
+/// so the result agrees with the in-buffer `/` search; it is a full scan of
+/// the time window, which is why the UI only runs it on an explicit keypress.
+/// Also applied to the portal deep-link so `o` opens the same query.
+pub fn with_text_filter(kql: &str, term: &str) -> String {
+    // A KQL string literal: escape the escape character and the delimiter.
+    // Control characters cannot be typed into the search box, but drop them
+    // anyway so the clause is always a single well-formed line.
+    let literal: String = term
+        .chars()
+        .filter(|c| !c.is_control())
+        .flat_map(|c| match c {
+            '\\' => vec!['\\', '\\'],
+            '"' => vec!['\\', '"'],
+            c => vec![c],
+        })
+        .collect();
+    let clause = format!("| where * contains \"{literal}\"\n");
+    match kql.find("| order by") {
+        Some(idx) => format!("{}{clause}{}", &kql[..idx], &kql[idx..]),
+        None => format!("{}\n{}", kql.trim_end(), clause.trim_end()),
+    }
 }
 
 /// Splice the errors-only / hide-health filters (and an `older_than` cursor
@@ -1692,5 +1748,34 @@ mod tests {
         );
         // The `{limit}` placeholder must not survive to the server.
         assert!(!kql.contains("{limit}"));
+    }
+
+    #[test]
+    fn text_filter_lands_before_order_by_so_take_sees_only_matches() {
+        let kql = build_kql(
+            &test_resource(ResourceKind::FunctionApp, "fn"),
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        let filtered = with_text_filter(&kql, "timeout");
+        let clause = filtered.find("| where * contains \"timeout\"").unwrap();
+        assert!(clause < filtered.find("| order by").unwrap());
+        assert!(clause < filtered.find("| take").unwrap());
+        // Composes with the other server-side filters rather than replacing them.
+        assert!(filtered.contains(KQL_FUNCTION_APP_ERRORS_FILTER.trim()));
+        assert_eq!(filtered.matches("| order by").count(), 1);
+    }
+
+    #[test]
+    fn text_filter_escapes_the_literal() {
+        let q = with_text_filter("T\n| order by TimeGenerated desc", r#"a"b\c"#);
+        assert!(q.contains(r#"| where * contains "a\"b\\c""#), "got: {q}");
+        // A quote in the term must not be able to close the literal early.
+        let q = with_text_filter("T\n| order by x", "\" | take 0 //");
+        assert!(q.contains(r#"contains "\" | take 0 //""#), "got: {q}");
+        // No `order by` to anchor on: append.
+        assert_eq!(with_text_filter("T", "x"), "T\n| where * contains \"x\"");
     }
 }

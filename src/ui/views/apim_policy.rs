@@ -2,15 +2,12 @@
 //! Enter. Renders the operation's policy XML in a scrollable paragraph; vim
 //! keys move the cursor, `g`/`G` jump to top/bottom.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
@@ -51,24 +48,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[1]);
 
     let Some(op_id) = op_id else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no operation selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no operation selected.", theme);
         render_footer(frame, chunks[2], theme);
         return;
     };
 
     if let Some(err) = state.apim.policy_error.get(op_id) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, inner);
+        super::error_body(frame, inner, err, theme);
         render_footer(frame, chunks[2], theme);
         return;
     }
@@ -76,32 +62,28 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.apim.policy_pending.contains(op_id);
     match state.apim.policy.get(op_id) {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading policy …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading policy …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load policy.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load policy.", theme);
         }
         Some(None) => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                inner,
                 "no policy configured for this operation.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+                theme,
+            );
         }
         Some(Some(xml)) => {
             let lines: Vec<Line> = xml
                 .lines()
                 .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(theme.fg))))
                 .collect();
-            state.apim.policy_pager.render(frame, inner, &lines, theme);
+            state
+                .apim
+                .policy_pager
+                .render(frame, inner, &lines, state.config.line_numbers, theme);
         }
     }
 
@@ -109,11 +91,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
+    super::muted_line(
+        frame,
+        area,
         format!("{}{FOOTER_EXTRA}", crate::ui::pager::FOOTER_KEYS),
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+        theme,
+    );
 }
 
 /// Pull the last two segments off a `…/apis/{api}/operations/{op}` id so the
@@ -129,12 +112,6 @@ fn short_operation_label(op_id: &str) -> Option<String> {
     Some(format!("{api}/{op}"))
 }
 
-/// Movement, search, selection and yank all live in the shared pager (see
-/// `AppState::active_pager`); the view has no keys of its own.
-pub fn handle(action: Action, state: &mut AppState) -> bool {
-    false
-}
-
 /// Selected operation's raw policy XML, for yank purposes. `None` when no
 /// policy is loaded or APIM reported the operation has no policy configured.
 pub fn yank_text(state: &AppState) -> Option<String> {
@@ -146,6 +123,7 @@ pub fn yank_text(state: &AppState) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::ui::events::Action;
     use crate::ui::state::View;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -207,8 +185,6 @@ mod tests {
             Some("a\nb\nc".to_string()),
         );
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        // The view itself has no keys; the registered pager owns them.
-        assert!(!handle(Action::MoveDown, &mut state));
         let pager = state.active_pager_mut().expect("policy view has a pager");
         assert!(pager.handle(Action::GotoBottom).consumed);
         assert_eq!(pager.cursor(), 2);

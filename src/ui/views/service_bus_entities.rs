@@ -7,12 +7,10 @@
 //! Enter on a topic pins it and opens [`View::ServiceBusSubscriptions`]; queues
 //! are terminal (Enter is a no-op there).
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -23,7 +21,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Tab queues/topics  Enter subs (topics)  / filter  Esc back  r refresh  y yank  o portal  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -75,20 +72,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(ns) = state.service_bus.selected_namespace.as_ref() else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no namespace selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no namespace selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -107,14 +95,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
 
     if let Some(err) = error {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -125,11 +106,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         } else {
             format!("press r to load {kind_label}.")
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, msg, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -150,11 +127,7 @@ fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
         } else {
             "no queues match the current filter."
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, area);
+        super::muted_line(frame, area, msg, theme);
         return;
     }
 
@@ -237,11 +210,7 @@ fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
         } else {
             "no topics match the current filter."
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, area);
+        super::muted_line(frame, area, msg, theme);
         return;
     }
 
@@ -353,11 +322,7 @@ fn format_bytes(bytes: Option<i64>) -> String {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Bare name of the entity (queue or topic) currently under the cursor. The
@@ -406,71 +371,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     }
     let len = current_len(state);
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.service_bus.entities_filter_active
-            || !state.service_bus.entities_filter.value().is_empty())
-    {
-        state.service_bus.entities_filter_active = false;
-        state.service_bus.entities_filter.reset();
-        state.service_bus.entities_cursor = 0;
-        return true;
-    }
-
-    if state.service_bus.entities_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.service_bus.entities_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.service_bus.entities_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.service_bus.entities_filter,
+        &mut state.service_bus.entities_filter_active,
+        &mut state.service_bus.entities_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.service_bus.entities_cursor =
-                    (state.service_bus.entities_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.service_bus.entities_cursor = state.service_bus.entities_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.service_bus.entities_cursor =
-                    (state.service_bus.entities_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.service_bus.entities_cursor =
-                state.service_bus.entities_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.service_bus.entities_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.service_bus.entities_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.service_bus.entities_cursor, len) => true,
         Action::StartSearch => {
             state.service_bus.entities_filter.reset();
             state.service_bus.entities_cursor = 0;

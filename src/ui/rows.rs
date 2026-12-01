@@ -94,6 +94,15 @@ impl RowSelect {
         self.cursor.get()
     }
 
+    /// Row count of the last frame.
+    pub fn len(&self) -> usize {
+        self.len.get()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len.get() == 0
+    }
+
     pub fn query(&self) -> &str {
         self.search_input.value()
     }
@@ -158,6 +167,64 @@ impl RowSelect {
     }
 }
 
+/// Panes narrower than this keep their full width for content.
+const GUTTER_MIN_PANE: u16 = 24;
+
+/// Carve the line-number gutter off the left of `area`: wide enough for the
+/// largest number (`len`) plus a space. Returns `(gutter, rest)`; the gutter
+/// is zero-width when there is nothing to number or no room to spare.
+///
+/// Numbers are 1-based positions in the list *as shown* (after any filter),
+/// which is exactly what `:N` jumps to.
+pub fn split_gutter(area: Rect, len: usize, show: bool) -> (Rect, Rect) {
+    if !show || len == 0 || area.width < GUTTER_MIN_PANE {
+        return (Rect::new(area.x, area.y, 0, area.height), area);
+    }
+    let width = len.to_string().len() as u16 + 1;
+    let parts = Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).split(area);
+    (parts[0], parts[1])
+}
+
+/// Write row `index`'s 1-based number into the gutter at screen row `y`.
+pub fn paint_number(
+    frame: &mut Frame,
+    gutter: Rect,
+    y: u16,
+    index: usize,
+    is_cursor: bool,
+    theme: &Theme,
+) {
+    if gutter.width < 2 || y < gutter.top() || y >= gutter.bottom() {
+        return;
+    }
+    let style = if is_cursor {
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.muted)
+    };
+    let text = format!("{:>w$}", index + 1, w = gutter.width as usize - 1);
+    frame.buffer_mut().set_string(gutter.x, y, text, style);
+}
+
+/// Number the rows of a hand-painted list: `body` is where its rows were
+/// drawn one per line, starting at row index `first`.
+pub fn number_rows(
+    frame: &mut Frame,
+    gutter: Rect,
+    body: Rect,
+    first: usize,
+    (cursor, len): (usize, usize),
+    theme: &Theme,
+) {
+    for (offset, y) in (body.top()..body.bottom()).enumerate() {
+        let index = first + offset;
+        if index >= len {
+            break;
+        }
+        paint_number(frame, gutter, y, index, index == cursor, theme);
+    }
+}
+
 /// Where a table stands: the (already clamped) cursor row, how many rows it
 /// has, and the view's persisted scroll offset.
 pub struct Rows<'a> {
@@ -195,6 +262,7 @@ pub fn render_table(
     } else {
         (None, area)
     };
+    let (gutter, body) = split_gutter(body, len, state.config.line_numbers);
     // Kept only when its text has to be read back for the search.
     let for_text = searching.then(|| table.clone());
 
@@ -216,6 +284,14 @@ pub fn render_table(
         let y = first_row_y as usize + i.checked_sub(ts.offset())?;
         (y < body.bottom() as usize).then_some(y as u16)
     };
+
+    for i in ts.offset()..len {
+        let Some(y) = screen_y(i) else {
+            break;
+        };
+        paint_number(frame, gutter, y, i, i == cursor, theme);
+    }
+    let buf = frame.buffer_mut();
 
     if let Some(anchor) = rows.visual_anchor {
         let anchor = anchor.min(len.saturating_sub(1));
@@ -458,5 +534,39 @@ mod tests {
 
         state.rows.clear();
         assert!(state.rows.find(0, 1, true).is_none());
+    }
+
+    #[test]
+    fn gutter_numbers_follow_the_scroll_offset() {
+        let mut state = AppState::new(Config::default());
+        let top = Cell::new(0);
+        // Off by default: rows start at the pane's left edge.
+        let plain = draw(&state, 120, 100, &top);
+        assert!(row_text(&plain, 7, plain.area).0.starts_with("▍ item-100"));
+        state.config.line_numbers = true;
+        let top = Cell::new(0);
+        let buf = draw(&state, 120, 100, &top);
+        // Header row is unnumbered; body rows carry their 1-based position.
+        assert!(row_text(&buf, 0, buf.area)
+            .0
+            .trim_start()
+            .starts_with("NAME"));
+        let numbered: Vec<String> = (1..8).map(|y| row_text(&buf, y, buf.area).0).collect();
+        assert!(
+            numbered.last().unwrap().starts_with("101 ▍ item-100"),
+            "{numbered:?}"
+        );
+        assert!(numbered[0].starts_with(" 95 "), "{numbered:?}");
+        assert_eq!(state.rows.len(), 120);
+
+        // Too narrow or empty: no gutter is carved.
+        let (g, rest) = split_gutter(Rect::new(0, 0, 10, 5), 50, true);
+        assert_eq!((g.width, rest.width), (0, 10));
+        let (g, _) = split_gutter(Rect::new(0, 0, 80, 5), 0, true);
+        assert_eq!(g.width, 0);
+        let (g, rest) = split_gutter(Rect::new(0, 0, 80, 5), 1234, true);
+        assert_eq!((g.width, rest.x), (5, 5));
+        let (g, rest) = split_gutter(Rect::new(0, 0, 80, 5), 1234, false);
+        assert_eq!((g.width, rest.width), (0, 80));
     }
 }

@@ -4,8 +4,6 @@
 //! and vice versa. The "Go to" section lists the palette commands that jump
 //! between categories, so every other mode is one `:command` away.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -29,6 +27,11 @@ const NAVIGATION: Section = (
         (
             "/",
             "filter (name lists) or search (logs, tables, text views)",
+        ),
+        (":N", "go to line N"),
+        (
+            ":set nu / nonu / nu!",
+            "line numbers on / off / toggle (saved; off by default)",
         ),
         ("n / N", "next / prev search match"),
         ("V", "visual-line select; y yanks the selection"),
@@ -65,6 +68,10 @@ const DETAIL_LOGS: Section = (
         (
             "t",
             "live tail: real-time log stream, no workspace access needed (Container App logs)",
+        ),
+        (
+            "Ctrl-s",
+            "run the / search server-side over the whole window (logs); Esc clears",
         ),
         ("Tab / S-Tab", "cycle source filter (logs)"),
         (

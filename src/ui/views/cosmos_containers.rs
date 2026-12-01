@@ -2,12 +2,10 @@
 //! the pinned `{account, database}`. Enter on a row pins the container name
 //! and opens [`View::CosmosItem`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::storage_account_overview::human_count;
@@ -19,7 +17,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter items  / filter  Esc back  r refresh  y yank name  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -72,33 +69,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(key) = cache_key else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no database selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no database selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.cosmos.containers_error.get(&key) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -107,32 +88,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.cosmos.containers_pending.contains(&key);
     match containers {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading containers …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading containers …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load containers.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load containers.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no containers in this database.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "no containers in this database.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no containers match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             // CONTAINER absorbs the leftover width; on a narrow terminal it
@@ -242,11 +212,7 @@ fn item_count_cell<'a>(state: &AppState, coll: &str, theme: &Theme) -> Cell<'a> 
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Cosmos defaultTtl semantics: `None` / 0 = TTL disabled, `-1` = enabled but
@@ -272,70 +238,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     };
     let len = state.cosmos.filtered_containers(&account_id, &db).len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.cosmos.containers_filter_active
-            || !state.cosmos.containers_filter.value().is_empty())
-    {
-        state.cosmos.containers_filter_active = false;
-        state.cosmos.containers_filter.reset();
-        state.cosmos.containers_cursor = 0;
-        return true;
-    }
-
-    if state.cosmos.containers_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.cosmos.containers_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.cosmos.containers_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.cosmos.containers_filter,
+        &mut state.cosmos.containers_filter_active,
+        &mut state.cosmos.containers_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.cosmos.containers_cursor = (state.cosmos.containers_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.cosmos.containers_cursor = state.cosmos.containers_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.cosmos.containers_cursor =
-                    (state.cosmos.containers_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.cosmos.containers_cursor =
-                state.cosmos.containers_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.cosmos.containers_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.cosmos.containers_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.cosmos.containers_cursor, len) => true,
         Action::StartSearch => {
             state.cosmos.containers_filter.reset();
             state.cosmos.containers_cursor = 0;

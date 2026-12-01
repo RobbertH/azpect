@@ -8,8 +8,6 @@
 //! / NIC reference, indented. An empty pool gets a single `(empty pool)`
 //! placeholder so the user can still see that the pool exists.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -24,7 +22,6 @@ use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str = "j/k move  Esc back  r refresh  y yank  o open in portal  ? help";
-const HALF_PAGE: usize = 10;
 
 /// Resource id of the Application Gateway we're drilling into. Resolved off
 /// the currently selected resource — kept here (not in state) because the
@@ -133,11 +130,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[0]);
 
     let Some(gw_id) = gateway_id(state) else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no Application Gateway selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no Application Gateway selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -156,25 +149,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.appgw.pools_pending.contains(&gw_id);
     match pools {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading backend pools …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading backend pools …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load backend pools.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load backend pools.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                inner,
                 "this Application Gateway has no backend pools configured.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+                theme,
+            );
         }
         Some(rows) => {
             let flat = flatten(rows);
@@ -184,6 +170,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             }
             let cursor = state.appgw.cursor.min(flat.len() - 1);
             let (bar, inner) = crate::ui::rows::split_bar(state, inner);
+            let (gutter, inner) =
+                crate::ui::rows::split_gutter(inner, flat.len(), state.config.line_numbers);
             let visible = inner.height as usize;
             let scroll = edge_scroll(&state.appgw.view_top, cursor, flat.len(), visible);
 
@@ -195,6 +183,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .map(|(i, row)| render_row(row, state.rows.selects(i, cursor), theme))
                 .collect();
             frame.render_widget(Paragraph::new(lines), inner);
+            crate::ui::rows::number_rows(frame, gutter, inner, scroll, (cursor, flat.len()), theme);
             let texts = || {
                 flat.iter()
                     .map(|row| {
@@ -272,11 +261,7 @@ fn render_row(row: &Row, selected: bool, theme: &Theme) -> Line<'static> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -291,36 +276,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .unwrap_or(0);
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.appgw.cursor = (state.appgw.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.appgw.cursor = state.appgw.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.appgw.cursor = (state.appgw.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.appgw.cursor = state.appgw.cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.appgw.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.appgw.cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.appgw.cursor, len) => true,
         // OpenSelected is a no-op: there's no deeper drill-in level. Swallow
         // it so Enter doesn't bubble up to global handlers and accidentally
         // do something surprising.

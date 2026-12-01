@@ -11,8 +11,6 @@
 //! view-scoped actions (queues on the storage account overview). Lane 3 is responsible for the chord state
 //! machine (e.g. tracking the first `g` of `g g`).
 
-#![allow(dead_code, unused_variables)]
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::azure::metrics::{MetricsResult, TimeRange};
@@ -241,7 +239,7 @@ pub enum AppEvent {
     },
     /// Background load completion: one page of `StorageBlobLogs` rows for the
     /// storage access-logs view. `generation` mirrors
-    /// `StorageCache::access_generation` — a page fetched under an older
+    /// `AccessLog::generation` — a page fetched under an older
     /// query scope (window / container / exclude-me) is discarded on landing.
     /// `append` marks a scroll-past-bottom *older-than* page — see
     /// `KeyVaultAccessLoaded`.
@@ -271,7 +269,7 @@ pub enum AppEvent {
     },
     /// Background load completion: one page of `ContainerRegistryRepositoryEvents`
     /// rows for the registry access-logs view. `generation` mirrors
-    /// `RegistryCache::access_generation` — a page fetched under an older
+    /// `AccessLog::generation` — a page fetched under an older
     /// query scope (window / repository / exclude-me) is discarded on landing.
     /// `append` marks a scroll-past-bottom *older-than* page — see
     /// `KeyVaultAccessLoaded`.
@@ -282,7 +280,7 @@ pub enum AppEvent {
     },
     /// Background load completion: registry-wide pull/push counts from
     /// Monitor platform metrics for the access-logs view's activity chart.
-    /// Guarded by the same `access_generation` token as the event page —
+    /// Guarded by the same `AccessLog::generation` token as the event page —
     /// the chart depends on the window, which is part of that scope.
     RegistryAccessMetricsLoaded {
         generation: u64,
@@ -415,7 +413,7 @@ pub enum AppEvent {
     },
     /// Background load completion: one page of Key Vault `AuditEvent` rows
     /// for the access-logs view. `generation` mirrors
-    /// `KeyVaultCache::access_generation` — a page fetched under an older
+    /// `AccessLog::generation` — a page fetched under an older
     /// query scope (window / item / exclude-me) is discarded on landing.
     /// `append` marks a scroll-past-bottom *older-than* page (push onto the
     /// end) vs. the initial / refresh fetch (replace), mirroring `LogsLoaded`.
@@ -535,6 +533,12 @@ pub enum Action {
     /// App Service's `/robots933456.txt` warm-up ping). Bound to `H`, scoped
     /// to the logs view.
     ToggleHideHealth,
+    /// Logs view: run the `/` query **server-side** — refetch with the text
+    /// as a KQL filter, so it reaches rows that were never loaded. Bound to
+    /// `Ctrl-s`, both inside the search box (instead of `Enter`, which only
+    /// searches the loaded rows) and afterwards on a committed query. Never
+    /// triggered implicitly: it is a full scan of the time window.
+    ServerSearch,
     /// Logs view (Container Apps): switch between historical Log Analytics
     /// rows and the real-time log stream. Bound to `t` (tail).
     ToggleLiveTail,
@@ -669,6 +673,15 @@ pub fn key_to_action(key: KeyEvent, view: View, search_active: bool) -> Action {
     // search input owns printable keys.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Action::Back;
+    }
+
+    // `Ctrl-s` sends the logs search to the server. Resolved ahead of the
+    // search-mode capture because it is the box's second commit key.
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.code == KeyCode::Char('s')
+        && view == View::Logs
+    {
+        return Action::ServerSearch;
     }
 
     // Search-mode capture: the input field eats most keys, but vertical
@@ -1210,6 +1223,27 @@ mod tests {
         assert_ne!(
             key_to_action(key('n'), View::EnvVars, false),
             Action::AddEnvVar
+        );
+    }
+
+    #[test]
+    fn ctrl_s_is_server_search_in_logs_even_while_typing() {
+        assert_eq!(
+            key_to_action(key_ctrl('s'), View::Logs, false),
+            Action::ServerSearch
+        );
+        assert_eq!(
+            key_to_action(key_ctrl('s'), View::Logs, true),
+            Action::ServerSearch
+        );
+        // Plain `s` keeps its meaning, and the chord is inert elsewhere.
+        assert_eq!(
+            key_to_action(key('s'), View::Logs, false),
+            Action::ShellIntoContainer
+        );
+        assert_ne!(
+            key_to_action(key_ctrl('s'), View::List, false),
+            Action::ServerSearch
         );
     }
 }

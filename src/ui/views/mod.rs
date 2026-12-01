@@ -83,6 +83,129 @@ pub(crate) fn key_ladder_spans(
     spans
 }
 
+/// Rows a half-page key (`Ctrl-d` / `Ctrl-u`) moves a list cursor.
+const HALF_PAGE: usize = 10;
+
+/// Apply a cursor-movement key to a list of `len` rows. Returns `false`,
+/// leaving the cursor alone, for any other action — so a view's `match` can
+/// take all six movement keys in one guarded arm.
+pub(crate) fn move_cursor(
+    action: crate::ui::events::Action,
+    cursor: &mut usize,
+    len: usize,
+) -> bool {
+    use crate::ui::events::Action;
+    let last = len.saturating_sub(1);
+    *cursor = match action {
+        Action::MoveDown => (*cursor + 1).min(last),
+        Action::MoveUp => cursor.saturating_sub(1),
+        Action::HalfPageDown => (*cursor + HALF_PAGE).min(last),
+        Action::HalfPageUp => cursor.saturating_sub(HALF_PAGE),
+        Action::GotoTop => 0,
+        Action::GotoBottom => last,
+        _ => return false,
+    };
+    true
+}
+
+/// One muted line filling `area` — a view's loading / empty / hint state.
+pub(crate) fn muted_line<'a>(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    text: impl Into<std::borrow::Cow<'a, str>>,
+    theme: &Theme,
+) {
+    let line = Line::from(Span::styled(text, Style::default().fg(theme.muted)));
+    frame.render_widget(ratatui::widgets::Paragraph::new(line), area);
+}
+
+/// A fetch error in place of a view's body. `Text` keeps any line breaks from
+/// a pretty-printed JSON error body; `wrap` folds long lines so nothing runs
+/// off the right edge.
+pub(crate) fn error_body(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    err: impl std::fmt::Display,
+    theme: &Theme,
+) {
+    let text =
+        ratatui::text::Text::styled(format!("error: {err}"), Style::default().fg(theme.critical));
+    let p = ratatui::widgets::Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false });
+    frame.render_widget(p, area);
+}
+
+/// The focused `/` filter box: `> value█`.
+pub(crate) fn filter_input_line(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    value: &str,
+    theme: &Theme,
+) {
+    let line = Line::from(vec![
+        Span::styled("> ", Style::default().fg(theme.accent)),
+        Span::styled(value.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("█", Style::default().fg(theme.accent)),
+    ]);
+    frame.render_widget(ratatui::widgets::Paragraph::new(line), area);
+}
+
+/// The keys a list's `/` filter box takes before the list itself sees them.
+/// Returns `Some(consumed)` when the key is settled here; `None` lets the
+/// view carry on with it.
+///
+/// Esc clears the filter whether the box is still focused or it was applied
+/// then defocused (Enter / Down) — only a clear list lets Esc fall through to
+/// navigation. While the box has focus, Enter commits it (keeping the value),
+/// Down hands focus back to the filtered list, the other movement keys keep
+/// steering the rows, and everything else is left to be typed into the box.
+pub(crate) fn filter_keys(
+    action: crate::ui::events::Action,
+    filter: &mut tui_input::Input,
+    active: &mut bool,
+    cursor: &mut usize,
+) -> Option<bool> {
+    use crate::ui::events::Action;
+    if action == Action::Back && (*active || !filter.value().is_empty()) {
+        *active = false;
+        filter.reset();
+        *cursor = 0;
+        return Some(true);
+    }
+    if *active {
+        match action {
+            Action::OpenSelected => {
+                *active = false;
+                return Some(true);
+            }
+            Action::MoveDown => *active = false,
+            Action::MoveUp
+            | Action::HalfPageDown
+            | Action::HalfPageUp
+            | Action::GotoTop
+            | Action::GotoBottom => {}
+            _ => return Some(false),
+        }
+    }
+    None
+}
+
+/// A `width` × `height` rect centred in `area`, clamped to fit — the frame
+/// for a modal popup.
+pub(crate) fn centered(
+    width: u16,
+    height: u16,
+    area: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    ratatui::layout::Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
 /// Truncate `s` to at most `max` display columns (counted in chars), replacing
 /// the dropped tail's last column with an ellipsis.
 ///

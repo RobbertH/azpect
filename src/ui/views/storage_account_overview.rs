@@ -13,8 +13,6 @@
 //! footer call-out makes that explicit so users don't read the numbers as
 //! real-time.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -40,11 +38,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(Span::styled(" overview ", Style::default().fg(theme.fg)));
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no storage account selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no storage account selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -94,11 +88,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         } else {
             "press r to load stats."
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, msg, theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -259,11 +249,7 @@ fn render_tile(frame: &mut Frame, area: Rect, title: &str, rows: &[(&str, String
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// `YYYY-MM-DD HH:MM UTC`. Compact enough to fit comfortably in the block

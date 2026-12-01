@@ -3,12 +3,10 @@
 //! [`crate::ui::state::RegistryCache::selected_registry`]. Enter on a row pins
 //! the repository name and opens [`View::RegistryTags`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::detail::format_count;
@@ -19,7 +17,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter tags  l access log  / filter  Esc back  r refresh  y yank name  ? help";
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -76,33 +73,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(registry) = state.registry.selected_registry.as_ref() else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no registry selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no registry selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.registry.repositories_error.get(&registry.id) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -111,32 +92,21 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.registry.repositories_pending.contains(&registry.id);
     match repositories {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading repositories …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading repositories …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load repositories.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load repositories.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no repositories in this registry.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "no repositories in this registry.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no repositories match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             // Activity columns come from one summarize over the registry's
@@ -253,11 +223,7 @@ fn activity_note(state: &AppState, registry_id: &str) -> Option<String> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -271,72 +237,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     };
     let len = state.registry.filtered_repositories(&registry_id).len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.registry.repositories_filter_active
-            || !state.registry.repositories_filter.value().is_empty())
-    {
-        state.registry.repositories_filter_active = false;
-        state.registry.repositories_filter.reset();
-        state.registry.repositories_cursor = 0;
-        return true;
-    }
-
-    if state.registry.repositories_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.registry.repositories_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.registry.repositories_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.registry.repositories_filter,
+        &mut state.registry.repositories_filter_active,
+        &mut state.registry.repositories_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.registry.repositories_cursor =
-                    (state.registry.repositories_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.registry.repositories_cursor =
-                state.registry.repositories_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.registry.repositories_cursor =
-                    (state.registry.repositories_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.registry.repositories_cursor =
-                state.registry.repositories_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.registry.repositories_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.registry.repositories_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.registry.repositories_cursor, len) => true,
         Action::StartSearch => {
             state.registry.repositories_filter.reset();
             state.registry.repositories_cursor = 0;

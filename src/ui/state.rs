@@ -1,8 +1,6 @@
 //! Shared application state. Both the event loop (Lane 3) and the view
 //! renderers (Lane 4) read this struct, so it's part of the contract.
 
-#![allow(dead_code, unused_variables)]
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
@@ -1052,50 +1050,8 @@ pub struct StorageCache {
     pub messages_error: HashMap<String, String>,
     pub messages_pager: crate::ui::pager::Pager,
 
-    // -- access-logs view (`l` on an account or container) -----------------
-    // Mirrors `KeyVaultCache` / `RegistryCache`'s access-log block
-    // field-for-field; see the doc comments there for the invariants.
-    /// Fetched `StorageBlobLogs` rows for the pinned account under the
-    /// *current* query scope (window / container / exclude-me). Dropped
-    /// whenever that scope changes.
-    pub access_events: Option<Vec<crate::azure::storage_logs::AccessEvent>>,
-    pub access_pending: bool,
-    pub access_error: Option<String>,
-    pub access_cursor: usize,
-    /// Persisted table scroll offset — see `accounts_view_top`.
-    pub access_view_top: Cell<usize>,
-    /// Monotonic fetch-scope token — a landing page whose generation is
-    /// stale is discarded (see `KeyVaultCache::access_generation`).
-    pub access_generation: u64,
-    /// Query time window; shares Key Vault's `AccessWindow` type.
-    pub access_window: crate::azure::key_vault_logs::AccessWindow,
-    /// Server-side "exclude me" (your UPN / object id / sign-in IP from the
-    /// token claims). Toggled with `m`.
-    pub access_exclude_self: bool,
-    /// Who the current page actually hid, for the header chip.
-    pub access_hidden: Option<crate::azure::key_vault_logs::SelfIdentity>,
-    /// Scope the query to one container — set when the view was opened with
-    /// `l` on a container row rather than on the account.
-    pub access_scope: Option<String>,
-    /// Client-side `OperationName` filter (`GetBlob`, …), cycled with
-    /// Tab / Shift+Tab through the distinct operations in the fetched page.
-    pub access_operation: Option<String>,
-    /// The page came back at the row cap — older rows in the window exist.
-    pub access_truncated: bool,
-    /// An *older-than* page is in flight (scroll-past-bottom fetch). Distinct
-    /// from `access_pending` so the body doesn't wipe back to "loading" while
-    /// appending — mirrors `LogsCache::loading_more`.
-    pub access_loading_more: bool,
-    /// Set by the view when the cursor pushes past the last row and the
-    /// window has more; drained by `after_action`, which spawns the
-    /// older-than fetch (view handlers can't spawn tasks).
-    pub access_fetch_older: bool,
-    /// Where Esc should land: `StorageContainers` when opened from a
-    /// container row, `StorageAccounts` when opened from the accounts list.
-    pub access_return_view: Option<View>,
-    /// Free-form custom-window input (`t`), e.g. "6m".
-    pub access_window_input: Input,
-    pub access_window_input_active: bool,
+    /// The access-logs view (`l` on an account or container).
+    pub access: crate::ui::access_log::AccessLog<crate::azure::storage_logs::AccessEvent, String>,
 }
 
 /// Sortable columns of the blobs table, in the order `Tab` cycles them
@@ -1191,13 +1147,6 @@ impl<'a> BlobRow<'a> {
     pub fn display_name(&self, prefix: &str) -> &'a str {
         let full = self.full_name();
         full.strip_prefix(prefix).unwrap_or(full)
-    }
-
-    pub fn as_blob(&self) -> Option<&'a crate::azure::storage::Blob> {
-        match self {
-            BlobRow::Blob(b) => Some(b),
-            BlobRow::Folder(_) => None,
-        }
     }
 }
 
@@ -1356,57 +1305,6 @@ impl StorageCache {
             .chain(blobs.into_iter().map(BlobRow::Blob))
             .collect()
     }
-
-    /// Access events with the client-side `access_operation` filter applied —
-    /// the view the access-logs table (and its cursor) indexes into. Mirrors
-    /// [`KeyVaultCache::visible_access_events`].
-    pub fn visible_access_events(&self) -> Vec<&crate::azure::storage_logs::AccessEvent> {
-        match self.access_events.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|e| {
-                    self.access_operation
-                        .as_deref()
-                        .is_none_or(|op| e.operation == op)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Distinct `OperationName` values in the fetched page, sorted — the Tab
-    /// cycle order for the operation filter.
-    pub fn access_operations(&self) -> Vec<String> {
-        let mut ops: Vec<String> = self
-            .access_events
-            .iter()
-            .flatten()
-            .map(|e| e.operation.clone())
-            .collect();
-        ops.sort();
-        ops.dedup();
-        ops
-    }
-
-    /// Reset the access-logs view for entering it fresh on the pinned
-    /// account (scoped to `scope` when opened from a container row).
-    /// Mirrors [`KeyVaultCache::enter_access_view`].
-    pub fn enter_access_view(&mut self, scope: Option<String>, return_view: View) {
-        self.access_events = None;
-        self.access_error = None;
-        self.access_pending = false;
-        self.access_cursor = 0;
-        self.access_view_top.set(0);
-        self.access_scope = scope;
-        self.access_operation = None;
-        self.access_truncated = false;
-        self.access_loading_more = false;
-        self.access_fetch_older = false;
-        self.access_return_view = Some(return_view);
-        self.access_window_input.reset();
-        self.access_window_input_active = false;
-        self.access_generation = self.access_generation.wrapping_add(1);
-    }
 }
 
 /// State for the Container Registries drill-in views. Mirrors `StorageCache`
@@ -1453,50 +1351,8 @@ pub struct RegistryCache {
     pub tags_filter: Input,
     pub tags_filter_active: bool,
 
-    // -- access-logs view (`l` on a registry or repository) ----------------
-    // Mirrors `KeyVaultCache`'s access-log block field-for-field; see the
-    // doc comments there for the invariants (generation guard, scope-drop).
-    /// Fetched `ContainerRegistryRepositoryEvents` rows for the pinned
-    /// registry under the *current* query scope (window / repository /
-    /// exclude-me). Dropped whenever that scope changes.
-    pub access_events: Option<Vec<crate::azure::registry_logs::AccessEvent>>,
-    pub access_pending: bool,
-    pub access_error: Option<String>,
-    pub access_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub access_view_top: Cell<usize>,
-    /// Monotonic fetch-scope token — a landing page whose generation is
-    /// stale is discarded (see `KeyVaultCache::access_generation`).
-    pub access_generation: u64,
-    /// Query time window; shares Key Vault's `AccessWindow` type.
-    pub access_window: crate::azure::key_vault_logs::AccessWindow,
-    /// Server-side "exclude me" (your UPN / object id / sign-in IP from the
-    /// token claims). Toggled with `m`.
-    pub access_exclude_self: bool,
-    /// Who the current page actually hid, for the header chip.
-    pub access_hidden: Option<crate::azure::key_vault_logs::SelfIdentity>,
-    /// Scope the query to one repository — set when the view was opened with
-    /// `l` on a repository row rather than on the registry.
-    pub access_scope: Option<String>,
-    /// Client-side `OperationName` filter (`Pull`, `Push`, …), cycled with
-    /// Tab / Shift+Tab through the distinct operations in the fetched page.
-    pub access_operation: Option<String>,
-    /// The page came back at the row cap — older rows in the window exist.
-    pub access_truncated: bool,
-    /// An *older-than* page is in flight (scroll-past-bottom fetch). Distinct
-    /// from `access_pending` so the body doesn't wipe back to "loading" while
-    /// appending — mirrors `LogsCache::loading_more`.
-    pub access_loading_more: bool,
-    /// Set by the view when the cursor pushes past the last row and the
-    /// window has more; drained by `after_action`, which spawns the
-    /// older-than fetch (view handlers can't spawn tasks).
-    pub access_fetch_older: bool,
-    /// Where Esc should land: `RegistryRepositories` when opened from a repo
-    /// row, `Registries` when opened from the registries list.
-    pub access_return_view: Option<View>,
-    /// Free-form custom-window input (`t`), e.g. "6m".
-    pub access_window_input: Input,
-    pub access_window_input_active: bool,
+    /// The access-logs view (`l` on a registry or repository).
+    pub access: crate::ui::access_log::AccessLog<crate::azure::registry_logs::AccessEvent, String>,
     /// Pull/push counts over `access_window` from Monitor platform metrics —
     /// always available (no diagnostic setting needed), so the view can show
     /// activity even when the event table is empty because repository events
@@ -1527,7 +1383,7 @@ pub struct RegistryCache {
     /// this cache derives `Default`).
     pub pulls_window: Option<crate::azure::key_vault_logs::AccessWindow>,
     /// Stale-fetch token for the PULLS column, same idea as
-    /// `access_generation`: bumped on every window change so an in-flight
+    /// `access.generation`: bumped on every window change so an in-flight
     /// total from the old window can't land under the new header.
     pub pulls_generation: u64,
     /// Free-form custom-window input (`t` on the registries list), e.g. "6m".
@@ -1614,58 +1470,14 @@ impl RegistryCache {
         }
     }
 
-    /// Access events with the client-side `access_operation` filter applied —
-    /// the view the access-logs table (and its cursor) indexes into. Mirrors
-    /// [`KeyVaultCache::visible_access_events`].
-    pub fn visible_access_events(&self) -> Vec<&crate::azure::registry_logs::AccessEvent> {
-        match self.access_events.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|e| {
-                    self.access_operation
-                        .as_deref()
-                        .is_none_or(|op| e.operation == op)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Distinct `OperationName` values in the fetched page, sorted — the Tab
-    /// cycle order for the operation filter.
-    pub fn access_operations(&self) -> Vec<String> {
-        let mut ops: Vec<String> = self
-            .access_events
-            .iter()
-            .flatten()
-            .map(|e| e.operation.clone())
-            .collect();
-        ops.sort();
-        ops.dedup();
-        ops
-    }
-
     /// Reset the access-logs view for entering it fresh on the pinned
     /// registry (scoped to `scope` when opened from a repository row).
     /// Mirrors [`KeyVaultCache::enter_access_view`].
     pub fn enter_access_view(&mut self, scope: Option<String>, return_view: View) {
-        self.access_events = None;
-        self.access_error = None;
-        self.access_pending = false;
-        self.access_cursor = 0;
-        self.access_view_top.set(0);
-        self.access_scope = scope;
-        self.access_operation = None;
-        self.access_truncated = false;
-        self.access_loading_more = false;
-        self.access_fetch_older = false;
-        self.access_return_view = Some(return_view);
-        self.access_window_input.reset();
-        self.access_window_input_active = false;
+        self.access.enter(scope, return_view);
         self.access_metrics = None;
         self.access_metrics_pending = false;
         self.access_metrics_error = None;
-        self.access_generation = self.access_generation.wrapping_add(1);
     }
 }
 
@@ -1959,52 +1771,11 @@ pub struct KeyVaultCache {
     /// touches the list cache. Cleared on Esc / close.
     pub secret_modal: Option<SecretModal>,
 
-    // -- access-logs view (`l` on a vault or on a specific item) -----------
-    /// Fetched `AuditEvent` rows for the pinned vault under the *current*
-    /// query scope (window / item / exclude-me). Dropped whenever that scope
-    /// changes — the scope is part of the query, not a client-side filter.
-    pub access_events: Option<Vec<crate::azure::key_vault_logs::AccessEvent>>,
-    pub access_pending: bool,
-    pub access_error: Option<String>,
-    pub access_cursor: usize,
-    /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
-    pub access_view_top: Cell<usize>,
-    /// Monotonic fetch-scope token, same idea as `LogsCache::generation`: a
-    /// landing page whose generation is stale is discarded, so rapid filter
-    /// toggles stay deterministic.
-    pub access_generation: u64,
-    /// Query time window; `0`/`1`/`7` keys plus a free-form custom entry
-    /// (`t`, e.g. "6m" / "1y").
-    pub access_window: crate::azure::key_vault_logs::AccessWindow,
-    /// Server-side "exclude me" (your UPN / sign-in IP from the token
-    /// claims). Toggled with `m`.
-    pub access_exclude_self: bool,
-    /// Who the current page actually hid (returned by the fetch), for the
-    /// header chip.
-    pub access_hidden: Option<crate::azure::key_vault_logs::SelfIdentity>,
-    /// Scope the query to one secret / certificate — set when the view was
-    /// opened with `l` on an item row rather than on the vault.
-    pub access_scope: Option<crate::azure::key_vault_logs::ItemScope>,
-    /// Client-side `OperationName` filter (`SecretGet`, …), cycled with
-    /// Tab / Shift+Tab through the distinct operations in the fetched page.
-    pub access_operation: Option<String>,
-    /// The page came back at the row cap — older rows in the window exist.
-    pub access_truncated: bool,
-    /// An *older-than* page is in flight (scroll-past-bottom fetch). Distinct
-    /// from `access_pending` so the body doesn't wipe back to "loading" while
-    /// appending — mirrors `LogsCache::loading_more`.
-    pub access_loading_more: bool,
-    /// Set by the view when the cursor pushes past the last row and the
-    /// window has more; drained by `after_action`, which spawns the
-    /// older-than fetch (view handlers can't spawn tasks).
-    pub access_fetch_older: bool,
-    /// Where Esc should land: `KeyVaultItems` when opened from an item row,
-    /// `KeyVaults` when opened from the vaults list.
-    pub access_return_view: Option<View>,
-    /// Free-form custom-window input (`t`), e.g. "6m". While active, raw
-    /// keystrokes flow into it; Enter parses + applies, Esc cancels.
-    pub access_window_input: Input,
-    pub access_window_input_active: bool,
+    /// The access-logs view (`l` on a vault or on a specific item).
+    pub access: crate::ui::access_log::AccessLog<
+        crate::azure::key_vault_logs::AccessEvent,
+        crate::azure::key_vault_logs::ItemScope,
+    >,
 }
 
 /// Payload for the secret-value reveal modal. The value is fetched on demand
@@ -2067,61 +1838,6 @@ impl KeyVaultCache {
             None => Vec::new(),
         }
     }
-
-    /// Access events with the client-side `access_operation` filter applied —
-    /// the view the access-logs table (and its cursor) indexes into.
-    pub fn visible_access_events(&self) -> Vec<&crate::azure::key_vault_logs::AccessEvent> {
-        match self.access_events.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|e| {
-                    self.access_operation
-                        .as_deref()
-                        .is_none_or(|op| e.operation == op)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Distinct `OperationName` values in the fetched page, sorted — the Tab
-    /// cycle order for the operation filter.
-    pub fn access_operations(&self) -> Vec<String> {
-        let mut ops: Vec<String> = self
-            .access_events
-            .iter()
-            .flatten()
-            .map(|e| e.operation.clone())
-            .collect();
-        ops.sort();
-        ops.dedup();
-        ops
-    }
-
-    /// Reset the access-logs view for entering it fresh on `vault` (scoped to
-    /// `scope` when opened from an item row). Filters and window survive
-    /// re-entry on the *same* vault+scope only when the buffer does; a scope
-    /// change always starts clean so stale rows can't masquerade as current.
-    pub fn enter_access_view(
-        &mut self,
-        scope: Option<crate::azure::key_vault_logs::ItemScope>,
-        return_view: View,
-    ) {
-        self.access_events = None;
-        self.access_error = None;
-        self.access_pending = false;
-        self.access_cursor = 0;
-        self.access_view_top.set(0);
-        self.access_scope = scope;
-        self.access_operation = None;
-        self.access_truncated = false;
-        self.access_loading_more = false;
-        self.access_fetch_older = false;
-        self.access_return_view = Some(return_view);
-        self.access_window_input.reset();
-        self.access_window_input_active = false;
-        self.access_generation = self.access_generation.wrapping_add(1);
-    }
 }
 
 /// State for the App registrations views: the tenant-wide list plus the
@@ -2156,7 +1872,7 @@ pub struct AppRegistrationCache {
     pub sign_ins_cursor: usize,
     /// Persisted table scroll offset — see `StorageCache::accounts_view_top`.
     pub sign_ins_view_top: Cell<usize>,
-    /// Monotonic fetch-scope token — see `KeyVaultCache::access_generation`.
+    /// Monotonic fetch-scope token — see `AccessLog::generation`.
     pub sign_ins_generation: u64,
     /// Query time window; `0`/`1`/`7`/`3` keys plus a free-form custom entry
     /// (`t`). Defaults to 7d (see [`Default`] impl note below).
@@ -2780,6 +2496,21 @@ pub struct LogsCache {
     /// (see [`crate::azure::logs::HEALTH_PATH_REGEX`]), so probe spam stops
     /// eating into the page budget. Like `errors_only`, toggling refetches.
     pub hide_health: bool,
+    /// Server-side free-text filter (`Ctrl-s` on a `/` query): the KQL keeps
+    /// only rows containing this text, so the buffer holds matches from the
+    /// whole window rather than just the newest page. `None` = unfiltered.
+    /// Like `errors_only` it scopes every fetch, pagination included.
+    pub server_query: Option<String>,
+    /// The rows on screen were fetched under a *previous* scope (filter /
+    /// window / server search) and are only being kept visible until the
+    /// fetch for the current scope lands — stale-while-revalidate, so a
+    /// toggle never blanks the table. Cleared when that fetch lands (or
+    /// fails, which drops the rows so the error is not hidden behind them).
+    pub stale: bool,
+    /// Set by the logs view when it changed the fetch scope outside the
+    /// usual toggle actions (applying / clearing `server_query`); the event
+    /// loop takes it and forces a fresh fetch past the loading debounce.
+    pub refetch_requested: bool,
     /// Client-side filter on `LogLine::source` (for Container Apps the
     /// emitting container, for Function Apps the table/function). `None`
     /// shows every cached line. Cycled with `s` through the distinct sources
@@ -2942,10 +2673,19 @@ impl LogsCache {
         // re-entered by the access-denied fallback).
         self.live = false;
         self.stop_live_tail();
+        self.stale = false;
         self.source_filter = None;
         self.search_active = false;
         self.search_input.reset();
         self.visual_anchor = None;
+        // A server-side text filter belongs to the search that set it. Its
+        // rows are a filtered slice, so the cached buffers go with it rather
+        // than reappearing later with no filter chip to explain the gaps.
+        if self.server_query.take().is_some() {
+            self.by_resource.clear();
+            self.more_available.clear();
+            self.generation = self.generation.wrapping_add(1);
+        }
         // A context jump is resource-specific (it centers on one error's
         // timestamp), so dropping into a different resource's logs must clear it
         // along with any anchor still waiting to resolve.
@@ -3176,15 +2916,15 @@ macro_rules! text_inputs {
         $visit!(_, $s.rows.search_active, $s.rows.search_input, Filter, none);
         $visit!(
             View::KeyVaultAccessLogs,
-            $s.key_vault.access_window_input_active,
-            $s.key_vault.access_window_input,
+            $s.key_vault.access.window_input_active,
+            $s.key_vault.access.window_input,
             Value,
             none
         );
         $visit!(
             View::RegistryAccessLogs,
-            $s.registry.access_window_input_active,
-            $s.registry.access_window_input,
+            $s.registry.access.window_input_active,
+            $s.registry.access.window_input,
             Value,
             none
         );
@@ -3197,8 +2937,8 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::StorageAccessLogs,
-            $s.storage.access_window_input_active,
-            $s.storage.access_window_input,
+            $s.storage.access.window_input_active,
+            $s.storage.access.window_input,
             Value,
             none
         );

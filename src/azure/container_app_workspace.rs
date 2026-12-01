@@ -8,8 +8,6 @@
 //! Container Apps don't expose this via per-resource diagnostic settings, so
 //! this is the only reliable path.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 
 use crate::azure::auth::AzureAuth;

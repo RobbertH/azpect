@@ -21,8 +21,6 @@
 //! comes back empty. The caller renders that as "no triggers" rather than an
 //! error — same decorative, best-effort policy as the other Function App fetches.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 
 use crate::azure::auth::AzureAuth;
@@ -55,6 +53,9 @@ pub async fn fetch(
     auth: &AzureAuth,
     function_app_id: &str,
 ) -> anyhow::Result<Vec<FunctionTrigger>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::function_app_triggers(function_app_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!("{function_app_id}/functions");
     let resp = client

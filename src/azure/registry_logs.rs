@@ -14,8 +14,6 @@
 //! - the registry's own name for the built-in admin user,
 //! - empty for anonymous pulls.
 
-#![allow(dead_code, unused_variables)]
-
 use std::collections::HashMap;
 
 use anyhow::anyhow;
@@ -23,7 +21,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::azure::auth::{AzureAuth, SCOPE_LOGS};
-use crate::azure::client::LogsClient;
+use crate::azure::client::{escape_kql, LogsClient};
 use crate::azure::key_vault_logs::{AccessWindow, SelfIdentity};
 use crate::azure::registries::Registry;
 
@@ -89,14 +87,19 @@ impl AccessEvent {
     }
 }
 
-/// One fetched page of access events plus the query metadata the header shows.
-#[derive(Debug, Default)]
-pub struct AccessPage {
-    pub events: Vec<AccessEvent>,
-    /// The page came back full — older rows in the window were cut off.
-    pub truncated: bool,
-    /// The identity the query excluded (when "exclude me" was on).
-    pub hidden: Option<SelfIdentity>,
+/// One fetched page of access events — see [`crate::azure::key_vault_logs::AccessPage`].
+pub type AccessPage = crate::azure::key_vault_logs::AccessPage<AccessEvent>;
+
+impl crate::azure::key_vault_logs::AccessRow for AccessEvent {
+    fn ts(&self) -> DateTime<Utc> {
+        self.ts
+    }
+    fn operation(&self) -> &str {
+        &self.operation
+    }
+    fn directory_id(&self) -> Option<String> {
+        crate::azure::sql_audit::graph_candidate(&self.identity)
+    }
 }
 
 pub async fn fetch(
@@ -107,6 +110,13 @@ pub async fn fetch(
     exclude_self: bool,
     before: Option<DateTime<Utc>>,
 ) -> anyhow::Result<AccessPage> {
+    if auth.is_demo() {
+        let mut page = crate::azure::demo::registry_access(window, repository, exclude_self);
+        if let Some(before) = before {
+            page.events.retain(|e| e.ts < before);
+        }
+        return Ok(page);
+    }
     // Resolve "me" from the same token the query will use — no extra call.
     let hidden = if exclude_self {
         let identity = SelfIdentity::from_token(&auth.token(SCOPE_LOGS).await?);
@@ -156,6 +166,9 @@ pub async fn fetch_repo_activity(
     registry: &Registry,
     window: &AccessWindow,
 ) -> anyhow::Result<HashMap<String, RepoActivity>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::registry_repo_activity(window));
+    }
     let client = LogsClient::new(auth.clone())?;
     let resp = client
         .query(&registry.id, REPO_ACTIVITY_KQL, &window.timespan())
@@ -223,11 +236,6 @@ fn parse_repo_activity(value: &serde_json::Value) -> anyhow::Result<HashMap<Stri
         );
     }
     Ok(out)
-}
-
-/// Escape a value for interpolation inside a double-quoted KQL string literal.
-fn escape_kql(value: &str) -> String {
-    value.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
 /// Build the repository-events query. `ContainerRegistryRepositoryEvents` is

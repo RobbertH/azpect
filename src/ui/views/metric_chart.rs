@@ -11,8 +11,6 @@
 //! difference is only the **summary line** (e.g. "total: 1.2k" vs "latest: 40%
 //! / peak 92%"), which each caller computes and passes in.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -196,13 +194,10 @@ pub(crate) fn render_time_axis_minutes(
     theme: &Theme,
 ) {
     let line = build_time_axis_minutes(total_minutes, area.width);
-    let p = Paragraph::new(Line::from(Span::styled(
-        line,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, line, theme);
 }
 
+#[cfg(test)]
 pub(crate) fn build_time_axis(range: TimeRange, width: u16) -> String {
     let total_minutes = match range {
         TimeRange::Hour => 60_i64,

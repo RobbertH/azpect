@@ -3,12 +3,10 @@
 //! message that started the run). Enter pins the row's content links and
 //! opens [`View::LogicAppContent`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::logic_app_runs::{duration_label, format_time, status_style};
@@ -19,7 +17,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter content  Esc back  r refresh  y yank action  o portal  ? help";
-const HALF_PAGE: usize = 10;
 
 /// Rows shown for the pinned run: the synthetic trigger row (when the run
 /// carries a trigger) followed by the fetched actions. Rebuilt per frame /
@@ -65,11 +62,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(" run actions ");
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no run selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no run selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -96,12 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[0]);
 
     if let Some(err) = state.logic_apps.actions_error.get(&key) {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, inner);
+        super::error_body(frame, inner, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -115,17 +103,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         } else {
             "press r to load run actions."
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, msg, theme);
     } else if rows.is_empty() {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "run has no recorded actions.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "run has no recorded actions.", theme);
     } else {
         let widths = [
             Constraint::Min(24),    // ACTION
@@ -195,11 +175,7 @@ fn build_row<'a>(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Name of the action (or trigger) under the cursor, for yank.
@@ -215,39 +191,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = visible_rows(state).len();
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.logic_apps.actions_cursor =
-                    (state.logic_apps.actions_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.logic_apps.actions_cursor = state.logic_apps.actions_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.logic_apps.actions_cursor =
-                    (state.logic_apps.actions_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.logic_apps.actions_cursor =
-                state.logic_apps.actions_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.logic_apps.actions_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.logic_apps.actions_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.logic_apps.actions_cursor, len) => true,
         Action::OpenSelected => {
             let workflow_id = state
                 .logic_apps

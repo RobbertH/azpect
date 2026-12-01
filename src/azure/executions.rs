@@ -22,8 +22,6 @@
 //! (workspace-based) App Insights at all fails table resolution server-side
 //! and the caller degrades the row to `not available`.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, Duration, DurationRound, Utc};
 use std::collections::HashMap;

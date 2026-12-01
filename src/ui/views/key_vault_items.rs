@@ -10,8 +10,6 @@
 //! the modal payload for its lifetime and never enters the list cache.
 //! Certificates have no plaintext value, so reveal is secrets-only.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Duration, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -90,33 +88,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(key) = cache_key else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no vault selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no vault selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.key_vault.items_error.get(&key) {
-        // `Text` (not a single `Line`) so the pretty-printed JSON envelope in
-        // the error keeps its line breaks; `wrap` then folds any long line.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -125,32 +107,31 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.key_vault.items_pending.contains(&key);
     match items {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                format!("loading {kind_label} …"),
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, format!("loading {kind_label} …"), theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 format!("press r to load {kind_label}."),
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 format!("no {kind_label} in this vault."),
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 format!("no {kind_label} match the current filter."),
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let now = Utc::now();
@@ -261,11 +242,7 @@ pub(crate) fn format_expiry(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 fn format_date(dt: Option<&DateTime<Utc>>) -> String {
@@ -342,68 +319,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     };
     let len = state.key_vault.filtered_items(&vault_id).len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.key_vault.items_filter_active || !state.key_vault.items_filter.value().is_empty())
-    {
-        state.key_vault.items_filter_active = false;
-        state.key_vault.items_filter.reset();
-        state.key_vault.items_cursor = 0;
-        return true;
-    }
-
-    if state.key_vault.items_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.key_vault.items_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.key_vault.items_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.key_vault.items_filter,
+        &mut state.key_vault.items_filter_active,
+        &mut state.key_vault.items_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.key_vault.items_cursor = (state.key_vault.items_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.key_vault.items_cursor = state.key_vault.items_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.key_vault.items_cursor =
-                    (state.key_vault.items_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.key_vault.items_cursor = state.key_vault.items_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.key_vault.items_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.key_vault.items_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.key_vault.items_cursor, len) => true,
         Action::StartSearch => {
             state.key_vault.items_filter.reset();
             state.key_vault.items_cursor = 0;
@@ -435,7 +361,8 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             if let Some(scope) = scope {
                 state
                     .key_vault
-                    .enter_access_view(Some(scope), View::KeyVaultItems);
+                    .access
+                    .enter(Some(scope), View::KeyVaultItems);
                 state.view = View::KeyVaultAccessLogs;
             }
             true

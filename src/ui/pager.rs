@@ -112,8 +112,20 @@ impl Pager {
         self.search_active
     }
 
+    #[cfg(test)]
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Number of lines in the document as last rendered.
+    pub fn line_count(&self) -> usize {
+        self.layout.borrow().texts.len()
+    }
+
+    /// Put the cursor on line `index` (0-based) — `:N`. The next render
+    /// scrolls it into view.
+    pub fn goto(&mut self, index: usize) {
+        self.cursor = index.min(self.line_count().saturating_sub(1));
     }
 
     /// The search box, for the event loop's shared text-input routing.
@@ -144,7 +156,14 @@ impl Pager {
     /// Draw `lines` into `area` and publish the layout for the key handler.
     /// The caller owns the surrounding chrome (border, title, footer) and its
     /// own empty / loading / error states.
-    pub fn render(&self, frame: &mut Frame, area: Rect, lines: &[Line<'_>], theme: &Theme) {
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        lines: &[Line<'_>],
+        numbers: bool,
+        theme: &Theme,
+    ) {
         let query = self.search_input.value().to_string();
         let show_bar = (self.search_active || !query.is_empty()) && area.height > 1;
         let (bar, body) = if show_bar {
@@ -154,6 +173,7 @@ impl Pager {
             (None, area)
         };
 
+        let (gutter, body) = crate::ui::rows::split_gutter(body, lines.len(), numbers);
         let width = body.width.max(1) as usize;
         let viewport = body.height as usize;
         let texts: Vec<String> = lines.iter().map(plain_text).collect();
@@ -196,6 +216,8 @@ impl Pager {
         let sel = theme.selection();
 
         let mut out: Vec<Line<'static>> = Vec::with_capacity(viewport);
+        // (screen row, line index) of each line's first wrapped row on screen.
+        let mut numbered: Vec<(u16, usize)> = Vec::new();
         let mut row = 0usize; // global wrapped-row index of the current line's first row
         for (idx, line) in lines.iter().enumerate() {
             let h = heights[idx];
@@ -218,6 +240,9 @@ impl Pager {
                 if global >= top + viewport {
                     break;
                 }
+                if r == 0 {
+                    numbered.push((body.y + out.len() as u16, idx));
+                }
                 let to = starts.get(r + 1).copied().unwrap_or(cells.len());
                 out.push(build_row(
                     &cells[from..to],
@@ -230,6 +255,9 @@ impl Pager {
             row += h;
         }
         frame.render_widget(Paragraph::new(out), body);
+        for (y, idx) in numbered {
+            crate::ui::rows::paint_number(frame, gutter, y, idx, idx == cursor, theme);
+        }
 
         if let Some(bar) = bar {
             self.render_bar(frame, bar, &texts, cursor, theme);
@@ -613,7 +641,7 @@ mod tests {
     fn draw(pager: &Pager, lines: &[Line<'static>], w: u16, h: u16) -> String {
         let theme = Theme::catppuccin_mocha();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| pager.render(f, f.area(), lines, &theme))
+        term.draw(|f| pager.render(f, f.area(), lines, true, &theme))
             .unwrap();
         let buf = term.backend().buffer().clone();
         (0..h)
@@ -725,7 +753,7 @@ mod tests {
         // match cells carry the highlight background.
         let theme = Theme::catppuccin_mocha();
         let mut term = Terminal::new(TestBackend::new(30, 6)).unwrap();
-        term.draw(|f| p.render(f, f.area(), &lines, &theme))
+        term.draw(|f| p.render(f, f.area(), &lines, true, &theme))
             .unwrap();
         let buf = term.backend().buffer().clone();
         let bar: String = (0..30).map(|x| buf[(x, 0)].symbol().to_string()).collect();
@@ -838,7 +866,7 @@ mod tests {
         let p = Pager::default();
         let theme = Theme::catppuccin_mocha();
         let mut term = Terminal::new(TestBackend::new(20, 3)).unwrap();
-        term.draw(|f| p.render(f, f.area(), &lines, &theme))
+        term.draw(|f| p.render(f, f.area(), &lines, true, &theme))
             .unwrap();
         let buf = term.backend().buffer().clone();
         assert!((0..20u16).all(|x| buf[(x, 0)].bg == theme.selection_bg));
@@ -865,5 +893,31 @@ mod tests {
         );
         assert_eq!(find_matches("aaa", "aa"), vec![(0, 2)]);
         assert!(find_matches("abc", "").is_empty());
+    }
+
+    #[test]
+    fn gutter_numbers_lines_once_and_goto_jumps() {
+        // A long second line wraps: its number appears on its first row only.
+        let mut lines = doc(120);
+        lines[1] = Line::from("w".repeat(60));
+        let mut p = Pager::default();
+        let screen = draw(&p, &lines, 40, 6);
+        let rows: Vec<&str> = screen.lines().collect();
+        assert!(rows[0].starts_with("  1 line 0"), "{rows:?}");
+        assert!(rows[1].starts_with("  2 wwww"), "{rows:?}");
+        assert!(rows[2].starts_with("    wwww"), "wrapped row is unnumbered");
+        assert!(rows[3].starts_with("  3 line 2"), "{rows:?}");
+        assert_eq!(p.line_count(), 120);
+
+        // `:100` — 0-based index 99 — lands the cursor and scrolls it in.
+        p.goto(99);
+        assert_eq!(p.cursor(), 99);
+        assert!(draw(&p, &lines, 40, 6).contains("100 line 99"));
+        // Out-of-range input is the caller's to refuse; goto itself clamps.
+        p.goto(5000);
+        assert_eq!(p.cursor(), 119);
+        // The numbers are not part of the text: yank stays clean.
+        p.handle(Action::ToggleVisualLine);
+        assert_eq!(p.selection_text().as_deref(), Some("line 119"));
     }
 }

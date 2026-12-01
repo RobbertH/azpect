@@ -2,15 +2,13 @@
 //! is an APIM service. Pressing Enter on a row opens [`View::ApimOperations`]
 //! for that API.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::edge_scroll;
+use super::{edge_scroll, truncate_ellipsis};
 use crate::azure::resources::ResourceKind;
 use crate::ui::events::Action;
 use crate::ui::state::{AppState, View};
@@ -18,7 +16,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter operations  / filter  y yank  o portal  Esc back  r refresh  ? help";
-const HALF_PAGE: usize = 10;
 
 const NAME_COL_WIDTH: usize = 32;
 const PATH_COL_WIDTH: usize = 20;
@@ -104,33 +101,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(svc_id) = svc_id_opt else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no APIM service selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no APIM service selected.", theme);
         render_footer(frame, chunks[2], theme);
         return;
     };
 
     if let Some(err) = state.apim.apis_error.get(&svc_id) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[2], theme);
         return;
     }
@@ -140,34 +121,25 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let filtered = state.apim.filtered_apis(&svc_id);
     match apis {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading APIs …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading APIs …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load APIs.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load APIs.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no APIs defined on this APIM service.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "no APIs match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "no APIs match the current filter.", theme);
         }
         Some(_) => {
+            let (gutter, body_area) =
+                crate::ui::rows::split_gutter(body_area, filtered.len(), state.config.line_numbers);
             // Reserve the top row of the body for the column-header line; the
             // data rows scroll beneath it.
             let parts =
@@ -200,20 +172,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     let selected = state.rows.selects(i, cursor);
                     let name = format!(
                         "{:<w$}",
-                        truncate_right(&api.display_name, NAME_COL_WIDTH),
+                        truncate_ellipsis(&api.display_name, NAME_COL_WIDTH),
                         w = NAME_COL_WIDTH
                     );
                     // Fold the leading `/` into the path cell so it aligns under
                     // the "path" header.
                     let path = format!(
                         "{:<w$}",
-                        truncate_right(&format!("/{}", api.path), PATH_COL_WIDTH),
+                        truncate_ellipsis(&format!("/{}", api.path), PATH_COL_WIDTH),
                         w = PATH_COL_WIDTH
                     );
                     // Static backend (`properties.serviceUrl`). `None` means the
                     // backend is chosen in policy, mirroring the operations view.
                     let (service_url, url_style) = match api.service_url.as_deref() {
-                        Some(u) => (truncate_right(u, url_width), Style::default().fg(theme.fg)),
+                        Some(u) => (
+                            truncate_ellipsis(u, url_width),
+                            Style::default().fg(theme.fg),
+                        ),
                         None => (
                             "— (set in policy)".to_string(),
                             Style::default().fg(theme.muted),
@@ -235,6 +210,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
             frame.render_widget(Paragraph::new(lines), rows_area);
+            crate::ui::rows::number_rows(
+                frame,
+                gutter,
+                rows_area,
+                scroll,
+                (cursor, filtered.len()),
+                theme,
+            );
         }
     }
 
@@ -259,11 +242,7 @@ fn column_header(theme: &Theme) -> Line<'static> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -274,74 +253,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // the end of what's rendered. Mirrors `storage_blobs::handle`.
     let len = state.apim.filtered_apis(&svc_id).len();
 
-    // While the filter input has focus, swallow most actions but let the
-    // dispatcher's filter-forwarding gate push raw chars into the buffer.
-    // Esc cancels (deactivates AND clears); Enter commits (deactivates, keeps
-    // the value). Down hands focus back to the filtered list.
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.apim.apis_filter_active || !state.apim.apis_filter.value().is_empty())
-    {
-        state.apim.apis_filter_active = false;
-        state.apim.apis_filter.reset();
-        state.apim.apis_cursor = 0;
-        return true;
-    }
-
-    if state.apim.apis_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.apim.apis_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.apim.apis_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.apim.apis_filter,
+        &mut state.apim.apis_filter_active,
+        &mut state.apim.apis_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.apim.apis_cursor = (state.apim.apis_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.apim.apis_cursor = state.apim.apis_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.apim.apis_cursor = (state.apim.apis_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.apim.apis_cursor = state.apim.apis_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.apim.apis_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.apim.apis_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.apim.apis_cursor, len) => true,
         Action::StartSearch => {
             state.apim.apis_filter.reset();
             state.apim.apis_cursor = 0;
@@ -366,19 +288,6 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
         _ => false,
     }
-}
-
-fn truncate_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    if max <= 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

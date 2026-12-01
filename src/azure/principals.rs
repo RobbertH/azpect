@@ -6,8 +6,6 @@
 //! a 403 (no directory-read permission), 404, or offline error is fine — the
 //! caller caches the failure and stops retrying.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 
 use crate::azure::auth::AzureAuth;
@@ -20,6 +18,9 @@ pub async fn resolve_display_name(
     auth: &AzureAuth,
     object_id: &str,
 ) -> anyhow::Result<Option<String>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::principal_display_name(object_id));
+    }
     let client = GraphClient::new(auth.clone())?;
     // `/directoryObjects/{id}` resolves users, service principals, and managed
     // identities alike; `$select` keeps the payload to just the name.

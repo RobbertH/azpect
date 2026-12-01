@@ -42,15 +42,13 @@
 //!   `nextLink` until exhausted, capped at [`MAX_ITEMS`] with a warn-and-stop
 //!   like `storage` / `registries`.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 
 use crate::azure::auth::{AzureAuth, SCOPE_KEY_VAULT};
-use crate::azure::client::ArmClient;
+use crate::azure::client::{truncate_error_body, ArmClient};
 use crate::azure::cosmos::{build_http, send_with_retry};
 
 /// One Key Vault discovered via Resource Graph.
@@ -114,14 +112,6 @@ impl ItemKind {
             ItemKind::Certificate => "certificates",
         }
     }
-
-    /// Short human label used in UI columns and error messages.
-    pub fn label(self) -> &'static str {
-        match self {
-            ItemKind::Secret => "secret",
-            ItemKind::Certificate => "certificate",
-        }
-    }
 }
 
 /// One secret or certificate inside a vault. Metadata only — the secret value
@@ -178,6 +168,9 @@ pub async fn list_vaults(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<KeyVault>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::key_vaults(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -221,6 +214,9 @@ pub async fn list_items(
     vault: &KeyVault,
     kind: ItemKind,
 ) -> anyhow::Result<Vec<KeyVaultItem>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::key_vault_items(kind));
+    }
     let host_uri = vault.vault_uri_or_default();
     let host = vault_host(&host_uri).unwrap_or_else(|| vault.name.clone());
     let bearer = auth
@@ -299,6 +295,9 @@ pub async fn get_secret_value(
     vault: &KeyVault,
     name: &str,
 ) -> anyhow::Result<String> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::key_vault_secret_value(name));
+    }
     let host_uri = vault.vault_uri_or_default();
     let host = vault_host(&host_uri).unwrap_or_else(|| vault.name.clone());
     let bearer = auth
@@ -360,19 +359,6 @@ fn format_error_body(s: &str) -> String {
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
         .unwrap_or_else(|| s.to_string());
     truncate_error_body(&pretty)
-}
-
-fn truncate_error_body(s: &str) -> String {
-    const LIMIT: usize = 1024;
-    if s.len() <= LIMIT {
-        s.to_string()
-    } else {
-        let mut end = LIMIT;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
 }
 
 /// Pull the host out of `https://vault.vault.azure.net/` for error messages
@@ -973,14 +959,6 @@ mod tests {
         );
         let msg = format!("{err}");
         assert!(msg.contains("ghost.vault.azure.net"), "got: {msg}");
-    }
-
-    #[test]
-    fn truncate_error_body_bounds_oversized_strings() {
-        let big = "x".repeat(5_000);
-        let out = truncate_error_body(&big);
-        assert!(out.ends_with('…'));
-        assert!(out.chars().count() <= 1_025);
     }
 
     #[test]

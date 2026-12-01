@@ -11,8 +11,6 @@
 //! The key handling + write spawn live in `app.rs` (they need `auth`/`tx`); this
 //! module is render-only, like the other modal renderers.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -55,7 +53,7 @@ fn render_editing(frame: &mut Frame, area: Rect, edit: &EnvVarEdit, resource: &s
     if edit.error.is_some() {
         height += 1;
     }
-    let popup = centered(70, height, area);
+    let popup = super::centered(70, height, area);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
@@ -199,7 +197,7 @@ fn render_confirming(
     }
 
     let height = lines.len() as u16 + 2; // borders
-    let popup = centered(70, height, area);
+    let popup = super::centered(70, height, area);
     if popup.width == 0 || popup.height == 0 {
         return;
     }
@@ -281,17 +279,5 @@ fn display_value(v: &str) -> String {
         "(empty)".to_string()
     } else {
         v.to_string()
-    }
-}
-
-/// Centered fixed-size rect, clamped to `area`.
-fn centered(width: u16, height: u16, area: Rect) -> Rect {
-    let w = width.min(area.width);
-    let h = height.min(area.height);
-    Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
     }
 }

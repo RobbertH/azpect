@@ -1,7 +1,5 @@
 //! `GET https://management.azure.com/subscriptions?api-version=2022-12-01`.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +25,9 @@ const MAX_PAGES: usize = 20;
 /// Follows `nextLink` pagination — large tenants page this endpoint, and
 /// reading only the first page would silently truncate the list.
 pub async fn list(auth: &AzureAuth) -> anyhow::Result<Vec<Subscription>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::subscriptions());
+    }
     let client = ArmClient::new(auth.clone())?;
     let mut resp = client
         .get("/subscriptions", &[("api-version", "2022-12-01")])

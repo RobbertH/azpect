@@ -1,7 +1,5 @@
 //! Resource list with fuzzy filter, favorites toggle, and a per-row health badge.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -9,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::edge_scroll;
+use super::{edge_scroll, truncate_ellipsis};
 use crate::azure::health::{derive, HealthStatus};
 use crate::azure::logs::supports_logs;
 use crate::azure::resources::{Resource, ResourceKind};
@@ -19,8 +17,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter open  l logs  f fav  F favs-only  / search  y yank  o portal  s sub  r refresh  ? help";
-
-const HALF_PAGE: usize = 10;
 
 /// Minimum column widths for the resource list. Fixed bases so that columns
 /// don't jump when the visible window changes which long names are on screen;
@@ -124,22 +120,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
 
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(state.list_filter.value(), Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, state.list_filter.value(), theme);
     }
 
     let filtered = state.filtered_resources();
 
     if state.loading_resources && filtered.is_empty() {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "loading api resources …",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, list_area);
+        super::muted_line(frame, list_area, "loading api resources …", theme);
     } else if filtered.is_empty() {
         let msg = if state.favorites_only {
             "no favorites in this subscription. press f on a row to add one."
@@ -148,12 +135,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         } else {
             "no Function Apps, APIM instances, or Container Apps found."
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, list_area);
+        super::muted_line(frame, list_area, msg, theme);
     } else {
+        let (gutter, list_area) =
+            crate::ui::rows::split_gutter(list_area, filtered.len(), state.config.line_numbers);
         // Carve off a 1-row header strip; the body gets the rest.
         let (header_area, body_area) = if list_area.height > 1 {
             let parts =
@@ -233,7 +218,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
                 let name = format!(
                     "{:<width$}",
-                    truncate_right(&r.name, max_name),
+                    truncate_ellipsis(&r.name, max_name),
                     width = max_name
                 );
 
@@ -252,13 +237,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
                 let version = format!(
                     "{:<width$}",
-                    truncate_right(&version_text(r, state), max_version),
+                    truncate_ellipsis(&version_text(r, state), max_version),
                     width = max_version
                 );
 
                 let rg = format!(
                     "{:<width$}",
-                    truncate_right(&r.resource_group, max_rg),
+                    truncate_ellipsis(&r.resource_group, max_rg),
                     width = max_rg
                 );
 
@@ -294,7 +279,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     // subscription list arrives.
                     let sub = subscription_display_name(state, &r.subscription_id)
                         .unwrap_or(&r.subscription_id);
-                    let sub = format!("{:<width$}", truncate_right(sub, max_sub), width = max_sub);
+                    let sub = format!(
+                        "{:<width$}",
+                        truncate_ellipsis(sub, max_sub),
+                        width = max_sub
+                    );
                     spans.push(Span::raw("  "));
                     spans.push(Span::styled(sub, Style::default().fg(theme.muted)));
                 }
@@ -305,7 +294,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 let (net_text, net_color) = network_cell(r, state, theme);
                 let network = format!(
                     "{:<width$}",
-                    truncate_right(&net_text, max_network),
+                    truncate_ellipsis(&net_text, max_network),
                     width = max_network
                 );
                 spans.push(Span::raw("  "));
@@ -328,13 +317,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .collect();
 
         frame.render_widget(Paragraph::new(lines), body_area);
+        crate::ui::rows::number_rows(
+            frame,
+            gutter,
+            body_area,
+            scroll,
+            (cursor, filtered.len()),
+            theme,
+        );
     }
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(footer, chunks[1]);
+    super::muted_line(frame, chunks[1], FOOTER_HINT, theme);
 }
 
 /// 5xx count over the fixed-24h health window for a row, once the health
@@ -644,19 +637,6 @@ fn flex_widths(
     (name, version, rg, sub, network)
 }
 
-fn truncate_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    if max <= 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
-}
-
 /// Clip a row's spans to `width` display columns, appending a muted `…` when
 /// content is dropped. Columns are left-aligned and fixed-width, so the cut only
 /// ever lands in the rightmost (least important) columns; the ellipsis makes a
@@ -742,36 +722,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     }
 
     match action {
-        Action::MoveDown => {
-            if filtered_len > 0 {
-                state.list_cursor = (state.list_cursor + 1).min(filtered_len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.list_cursor = state.list_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if filtered_len > 0 {
-                state.list_cursor = (state.list_cursor + HALF_PAGE).min(filtered_len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.list_cursor = state.list_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.list_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if filtered_len > 0 {
-                state.list_cursor = filtered_len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.list_cursor, filtered_len) => true,
         Action::OpenSelected => {
             // Most kinds open the generic Detail view; Application Gateways
             // skip that level and land directly on their backend-pools view,
@@ -1436,8 +1387,9 @@ mod tests {
         state.resources = vec![res];
         // Inner width exactly fits NAME grown to 50: base layout with the
         // SUBSCRIPTION column (61 fixed + 112 base columns) + NAME's 14-char
-        // deficit = 187, plus 2 for the block borders.
-        let backend = TestBackend::new(189, 8);
+        // deficit = 187, plus 2 for the block borders and 2 for the
+        // line-number gutter (one digit + a space).
+        let backend = TestBackend::new(191, 8);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let s = format!("{:?}", term.backend().buffer());

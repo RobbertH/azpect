@@ -8,8 +8,6 @@
 //! rather than an error toast (see the detail view), because azpect is happy to
 //! run read-only and app settings are a non-critical decoration.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 
 use crate::azure::auth::AzureAuth;
@@ -20,6 +18,9 @@ use crate::azure::env_vars::{from_app_settings, EnvVar};
 const API_VERSION: &str = "2023-12-01";
 
 pub async fn fetch(auth: &AzureAuth, function_app_id: &str) -> anyhow::Result<Vec<EnvVar>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::function_app_settings(function_app_id));
+    }
     let client = ArmClient::new(auth.clone())?;
     fetch_via(&client, function_app_id).await
 }

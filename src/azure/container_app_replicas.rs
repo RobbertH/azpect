@@ -9,8 +9,6 @@
 //! every replica runs *all* the containers defined in the revision template,
 //! so the response shape is replicas × containers.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 

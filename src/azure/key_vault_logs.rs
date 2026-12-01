@@ -15,7 +15,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::azure::auth::{AzureAuth, SCOPE_LOGS};
-use crate::azure::client::LogsClient;
+use crate::azure::client::{escape_kql, LogsClient};
 use crate::azure::key_vault::KeyVault;
 
 /// Rows per query. A full page sets [`AccessPage::truncated`]; scrolling past
@@ -200,15 +200,51 @@ impl SelfIdentity {
     }
 }
 
-/// One fetched page of access events plus the query metadata the header shows.
-#[derive(Debug, Default)]
-pub struct AccessPage {
-    pub events: Vec<AccessEvent>,
+/// What the shared access-log state (`ui::access_log`) needs from a row,
+/// whatever service it came from.
+pub trait AccessRow {
+    fn ts(&self) -> DateTime<Utc>;
+    fn operation(&self) -> &str;
+    /// The caller as a directory object id worth resolving to a display name
+    /// via Graph, when the row carries one.
+    fn directory_id(&self) -> Option<String>;
+}
+
+impl AccessRow for AccessEvent {
+    fn ts(&self) -> DateTime<Utc> {
+        self.ts
+    }
+    fn operation(&self) -> &str {
+        &self.operation
+    }
+    /// App callers carry only the appId GUID claim.
+    fn directory_id(&self) -> Option<String> {
+        (self.caller_kind == CallerKind::App)
+            .then(|| crate::azure::sql_audit::graph_candidate(&self.caller))
+            .flatten()
+    }
+}
+
+/// One fetched page of access events plus the query metadata the header
+/// shows. Shared by every access-log source; `E` is the service's row type.
+#[derive(Debug)]
+pub struct AccessPage<E = AccessEvent> {
+    pub events: Vec<E>,
     /// The page came back full — older rows in the window were cut off.
     pub truncated: bool,
     /// The identity the query excluded (when "exclude me" was on), so the
     /// header can say *who* is being hidden.
     pub hidden: Option<SelfIdentity>,
+}
+
+impl<E> Default for AccessPage<E> {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            truncated: false,
+            hidden: None,
+        }
+    }
 }
 
 /// Scope the query to one item, set when the view is opened with `l` on a
@@ -234,6 +270,13 @@ pub async fn fetch(
     exclude_self: bool,
     before: Option<DateTime<Utc>>,
 ) -> anyhow::Result<AccessPage> {
+    if auth.is_demo() {
+        let mut page = crate::azure::demo::key_vault_access(window, scope, exclude_self);
+        if let Some(before) = before {
+            page.events.retain(|e| e.ts < before);
+        }
+        return Ok(page);
+    }
     // Resolve "me" from the same token the query will use — no extra call.
     let hidden = if exclude_self {
         let identity = SelfIdentity::from_token(&auth.token(SCOPE_LOGS).await?);
@@ -264,11 +307,6 @@ pub async fn fetch(
         truncated,
         hidden,
     })
-}
-
-/// Escape a value for interpolation inside a double-quoted KQL string literal.
-fn escape_kql(value: &str) -> String {
-    value.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
 /// Build the `AzureDiagnostics` audit query. Identity columns are dynamic

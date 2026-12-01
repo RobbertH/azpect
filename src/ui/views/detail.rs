@@ -1,8 +1,6 @@
 //! Detail view: five sparklines (Requests, Http 5xx, Http 4xx, CPU, Memory)
 //! plus a header with the resource name + RG + health badge + window label.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -151,11 +149,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[1]);
 
     let Some(resource) = selected else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no resource selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no resource selected.", theme);
         render_footer(
             frame,
             chunks[2],
@@ -2366,9 +2360,7 @@ mod tests {
     fn meta_lines_full_shape_emits_expected_rows() {
         use crate::azure::container_app_overview::ContainerAppOverview;
         use crate::azure::container_app_revisions::ActiveRevisionMeta;
-        use crate::ui::theme::Theme;
 
-        let theme = Theme::catppuccin_mocha();
         let meta = ActiveRevisionMeta {
             name: "files-api--0000004".into(),
             image: Some("myacr/files-api:abc123".into()),
@@ -2508,9 +2500,7 @@ mod tests {
     #[test]
     fn meta_lines_collapses_missing_image_scale_and_fqdn() {
         use crate::azure::container_app_revisions::ActiveRevisionMeta;
-        use crate::ui::theme::Theme;
 
-        let theme = Theme::catppuccin_mocha();
         let meta = ActiveRevisionMeta {
             name: "rev".into(),
             image: None,
@@ -2527,8 +2517,6 @@ mod tests {
 
     #[test]
     fn meta_lines_empty_when_no_data() {
-        use crate::ui::theme::Theme;
-        let theme = Theme::catppuccin_mocha();
         assert!(container_app_meta_lines(None, None).is_empty());
     }
 
@@ -2676,8 +2664,6 @@ mod tests {
     fn meta_lines_emits_one_row_per_template_container() {
         use crate::azure::container_app_overview::{ContainerAppOverview, ContainerSpec};
         use crate::azure::container_app_revisions::ActiveRevisionMeta;
-        use crate::ui::theme::Theme;
-        let theme = Theme::catppuccin_mocha();
         let meta = ActiveRevisionMeta {
             name: "rev".into(),
             image: Some("primary:1.0".into()),

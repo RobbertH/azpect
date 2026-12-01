@@ -3,12 +3,10 @@
 //! no run. Opened with `t` from the runs view. Enter opens the firing's
 //! message content ([`View::LogicAppContent`]).
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::logic_app_runs::{duration_label, format_time, status_style};
@@ -31,11 +29,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .title(" trigger history ");
         let inner = block.inner(chunks[0]);
         frame.render_widget(block, chunks[0]);
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no logic app selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "no logic app selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
@@ -56,12 +50,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[0]);
 
     if let Some(err) = state.logic_apps.trigger_history_error.get(&workflow.id) {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, inner);
+        super::error_body(frame, inner, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -72,25 +61,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .contains(&workflow.id);
     match rows {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading trigger history …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "loading trigger history …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load trigger history.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+            super::muted_line(frame, inner, "press r to load trigger history.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                inner,
                 "no trigger firings in the retained history.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, inner);
+                theme,
+            );
         }
         Some(rows) => {
             let widths = [
@@ -152,11 +134,7 @@ fn build_row<'a>(h: &'a TriggerHistory, theme: &Theme) -> Row<'a> {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// The firing currently under the cursor, if any.

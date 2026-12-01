@@ -15,8 +15,6 @@
 //! - Referential integrity is tested below: every resource belongs to a demo
 //!   subscription, APIM children chain off the demo service id, and so on.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -256,6 +254,7 @@ pub fn resources(sub_ids: &[String]) -> Vec<Resource> {
 }
 
 /// The demo APIM service id (there is exactly one APIM in the mock tenant).
+#[cfg(test)]
 pub fn apim_service_id() -> String {
     resource_id(
         SUB_PROD,
@@ -2906,6 +2905,7 @@ pub fn logs(
     range: TimeRange,
     errors_only: bool,
     hide_health: bool,
+    search: Option<&str>,
     older_than: Option<DateTime<Utc>>,
     around: Option<DateTime<Utc>>,
 ) -> LogsPage {
@@ -2934,6 +2934,17 @@ pub fn logs(
     // Like the real KQL filter, hide-health composes with both branches above.
     if hide_health {
         lines.retain(|l| !is_health_probe_request(&l.message));
+    }
+    // Mirror of the server-side `where * contains` filter: any column.
+    if let Some(term) = search {
+        let term = term.to_lowercase();
+        lines.retain(|l| {
+            l.source.to_lowercase().contains(&term)
+                || l.message.to_lowercase().contains(&term)
+                || l.fields
+                    .iter()
+                    .any(|(_, v)| v.to_lowercase().contains(&term))
+        });
     }
     LogsPage {
         lines,
@@ -3353,8 +3364,8 @@ mod tests {
                 .into_iter()
                 .find(|r| r.kind == kind)
                 .expect("demo resource for kind");
-            let all = logs(&r, TimeRange::Hour, false, false, None, None);
-            let filtered = logs(&r, TimeRange::Hour, false, true, None, None);
+            let all = logs(&r, TimeRange::Hour, false, false, None, None, None);
+            let filtered = logs(&r, TimeRange::Hour, false, true, None, None, None);
             assert!(
                 all.lines
                     .iter()
@@ -3526,7 +3537,7 @@ mod tests {
         let rs = resources(&[]);
         let apim = rs.iter().find(|r| r.kind == ResourceKind::Apim).unwrap();
 
-        let page = logs(apim, TimeRange::Hour, false, false, None, None);
+        let page = logs(apim, TimeRange::Hour, false, false, None, None, None);
         assert!(!page.lines.is_empty());
         assert!(
             !page.has_more,
@@ -3546,7 +3557,7 @@ mod tests {
             assert!(w[0].ts >= w[1].ts);
         }
 
-        let errors = logs(apim, TimeRange::Hour, true, false, None, None);
+        let errors = logs(apim, TimeRange::Hour, true, false, None, None, None);
         assert!(
             !errors.lines.is_empty(),
             "demo data must include some 4xx/5xx"
@@ -3557,7 +3568,15 @@ mod tests {
             .all(|l| matches!(l.level, LogLevel::Warn | LogLevel::Error)));
 
         // Pagination cursor terminates immediately.
-        let older = logs(apim, TimeRange::Hour, false, false, Some(Utc::now()), None);
+        let older = logs(
+            apim,
+            TimeRange::Hour,
+            false,
+            false,
+            None,
+            Some(Utc::now()),
+            None,
+        );
         assert!(older.lines.is_empty());
         assert!(!older.has_more);
     }

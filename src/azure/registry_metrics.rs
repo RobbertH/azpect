@@ -14,8 +14,6 @@
 //! Metric retention is ~93 days; windows reaching further back simply show
 //! zeros for the older bins.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 
@@ -90,6 +88,9 @@ pub async fn fetch(
     registry: &Registry,
     window: &AccessWindow,
 ) -> anyhow::Result<RegistryActivity> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::registry_activity(window));
+    }
     let client = ArmClient::new(auth.clone())?;
     let path = format!(
         "{}/providers/Microsoft.Insights/metrics",

@@ -2,12 +2,10 @@
 //! to the current subscription scope. Pressing Enter on a row pins the account
 //! into `state.storage.selected_account` and opens [`View::StorageContainers`].
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use crate::azure::storage::StorageAccount;
@@ -17,7 +15,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter overview  l access log  / filter  Esc back  r refresh  y yank id  ? help";
-const HALF_PAGE: usize = 10;
 
 /// Above this width, the SUB ID column has enough room to spell out the full
 /// GUID (36 chars) without crowding NAME / RESOURCE GROUP. Picked to leave
@@ -86,58 +83,40 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     if let Some(err) = state.storage.accounts_error.as_deref() {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
 
     match state.storage.accounts.as_deref() {
         None if state.storage.accounts_pending => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading storage accounts …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading storage accounts …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load storage accounts.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load storage accounts.", theme);
         }
         // clippy: `as_deref()` yields a slice so `Some([])` matches empty here.
         Some([]) => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "No storage accounts found in selected subscriptions.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
             // Underlying list is non-empty but the active filter matched nothing.
             // Surface a message in the same style as the list view's filter miss.
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no storage accounts match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let wide = body_area.width >= WIDE_SUB_THRESHOLD;
@@ -382,11 +361,7 @@ fn account_row<'a>(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -394,77 +369,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // past the end of what's rendered. `len` mirrors the visible list.
     let len = state.storage.filtered_accounts().len();
 
-    // While the filter input has focus, swallow most actions but let the
-    // dispatcher's filter-forwarding gate push raw chars into the buffer.
-    // Esc cancels (deactivates AND clears); Enter commits (deactivates,
-    // keeps the value). Down hands focus back to the filtered list, the
-    // same Vim-ish handoff the resource list does.
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.storage.accounts_filter_active
-            || !state.storage.accounts_filter.value().is_empty())
-    {
-        state.storage.accounts_filter_active = false;
-        state.storage.accounts_filter.reset();
-        state.storage.accounts_cursor = 0;
-        return true;
-    }
-
-    if state.storage.accounts_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.storage.accounts_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.storage.accounts_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.storage.accounts_filter,
+        &mut state.storage.accounts_filter_active,
+        &mut state.storage.accounts_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.storage.accounts_cursor = (state.storage.accounts_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.storage.accounts_cursor = state.storage.accounts_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.storage.accounts_cursor =
-                    (state.storage.accounts_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.storage.accounts_cursor = state.storage.accounts_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.storage.accounts_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.storage.accounts_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.storage.accounts_cursor, len) => true,
         Action::StartSearch => {
             state.storage.accounts_filter.reset();
             state.storage.accounts_cursor = 0;
@@ -500,7 +415,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 .cloned();
             if let Some(account) = account {
                 state.storage.selected_account = Some(account);
-                state.storage.enter_access_view(None, View::StorageAccounts);
+                state.storage.access.enter(None, View::StorageAccounts);
                 state.view = View::StorageAccessLogs;
             }
             true

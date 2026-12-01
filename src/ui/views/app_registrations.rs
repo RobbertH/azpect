@@ -3,13 +3,11 @@
 //! stale registrations stand out. Enter or `l` on a row pins the app into
 //! `state.app_reg.selected_app` and opens [`View::AppRegistrationSignIns`].
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::Utc;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use super::{name_col_width, truncate_ellipsis};
@@ -21,7 +19,6 @@ use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter/l sign-in log  / filter  Esc back  r refresh  y yank app id  o portal  ? help";
-const HALF_PAGE: usize = 10;
 
 /// Days after which a last sign-in stops counting as "recent" and starts
 /// looking stale in the list (degraded → critical past a year).
@@ -71,53 +68,42 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     if let Some(err) = state.app_reg.apps_error.as_deref() {
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
 
     match state.app_reg.apps.as_deref() {
         None if state.app_reg.apps_pending => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading app registrations …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading app registrations …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "press r to load app registrations.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some([]) => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "No app registrations found in this tenant.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no app registrations match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             // NAME gets whatever width is left after the fixed columns; keep
@@ -263,11 +249,7 @@ fn build_row<'a>(
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// Pin the selected app and open its sign-in log. Enter and `l` both land
@@ -290,67 +272,17 @@ fn open_sign_ins(state: &mut AppState) {
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     let len = state.app_reg.filtered_apps().len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.app_reg.apps_filter_active || !state.app_reg.apps_filter.value().is_empty())
-    {
-        state.app_reg.apps_filter_active = false;
-        state.app_reg.apps_filter.reset();
-        state.app_reg.apps_cursor = 0;
-        return true;
-    }
-
-    if state.app_reg.apps_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.app_reg.apps_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.app_reg.apps_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.app_reg.apps_filter,
+        &mut state.app_reg.apps_filter_active,
+        &mut state.app_reg.apps_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.app_reg.apps_cursor = (state.app_reg.apps_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.app_reg.apps_cursor = state.app_reg.apps_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.app_reg.apps_cursor = (state.app_reg.apps_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.app_reg.apps_cursor = state.app_reg.apps_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.app_reg.apps_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.app_reg.apps_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.app_reg.apps_cursor, len) => true,
         Action::StartSearch => {
             state.app_reg.apps_filter.reset();
             state.app_reg.apps_cursor = 0;

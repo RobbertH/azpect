@@ -3,12 +3,10 @@
 //! pinned namespace, with their active / dead-letter message counts. Terminal
 //! view — subscriptions have no deeper level.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use crate::azure::service_bus::ServiceBusSubscription;
@@ -77,33 +75,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(key) = cache_key else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no topic selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no topic selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.service_bus.subscriptions_error.get(&key) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -235,11 +217,7 @@ fn render_msg(frame: &mut Frame, area: Rect, theme: &Theme, msg: &str) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
@@ -258,35 +236,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         .filtered_subscriptions(&ns_id, &topic)
         .len();
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.service_bus.subscriptions_filter_active
-            || !state.service_bus.subscriptions_filter.value().is_empty())
-    {
-        state.service_bus.subscriptions_filter_active = false;
-        state.service_bus.subscriptions_filter.reset();
-        state.service_bus.subscriptions_cursor = 0;
-        return true;
-    }
-
-    if state.service_bus.subscriptions_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.service_bus.subscriptions_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.service_bus.subscriptions_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.service_bus.subscriptions_filter,
+        &mut state.service_bus.subscriptions_filter_active,
+        &mut state.service_bus.subscriptions_cursor,
+    ) {
+        return consumed;
     }
 
     match action {

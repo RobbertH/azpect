@@ -5,8 +5,6 @@
 //! physical metric names depending on the resource. Callers see a uniform
 //! `Vec<MetricSeries>`.
 
-#![allow(dead_code, unused_variables)]
-
 use std::collections::HashMap;
 
 use anyhow::anyhow;
@@ -293,6 +291,9 @@ pub async fn fetch(
     resource: &Resource,
     range: TimeRange,
 ) -> anyhow::Result<MetricsResult> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::metrics(resource, range));
+    }
     // Function Apps get an extra Executions series from App Insights
     // `AppRequests` (Log Analytics, not Monitor — see `azure::executions`),
     // fetched concurrently with the Monitor metrics. A failure there (no App

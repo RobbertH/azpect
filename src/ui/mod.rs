@@ -1,5 +1,6 @@
 //! Terminal UI: state machine, event loop, theme, view rendering.
 
+pub mod access_log;
 pub mod app;
 pub mod breadcrumb;
 pub mod clipboard;

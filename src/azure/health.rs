@@ -7,8 +7,6 @@
 //! cases (a 4xx storm should still surface as `Degraded` even if the platform
 //! is happy with us).
 
-#![allow(dead_code, unused_variables)]
-
 use serde::{Deserialize, Serialize};
 
 use crate::azure::metrics::{MetricKind, MetricSeries};

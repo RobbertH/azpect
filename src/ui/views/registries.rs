@@ -8,12 +8,10 @@
 //! setting) over an adjustable window: `0`/`1`/`7` pick 1h/1d/7d, `t` takes
 //! a free-form window like "30d" or "6m". Defaults to 7d.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use super::detail::format_count;
@@ -26,7 +24,6 @@ use crate::ui::theme::Theme;
 
 // Footer text is assembled span-by-span in `render_footer` so the active
 // PULLS-window key lights up inside the `0/1/7/t` ladder.
-const HALF_PAGE: usize = 10;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
@@ -68,12 +65,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     // PULLS-column window entry row, shown only while `t` has focus. Same
@@ -99,46 +91,38 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     };
 
     if let Some(err) = state.registry.registries_error.as_deref() {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], state, theme);
         return;
     }
 
     match state.registry.registries.as_deref() {
         None if state.registry.registries_pending => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading container registries …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading container registries …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "press r to load container registries.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some([]) => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "No container registries found in selected subscriptions.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no container registries match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             // SUB columns only appear when looking at >1 subscription.
@@ -380,71 +364,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
     }
 
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.registry.registries_filter_active
-            || !state.registry.registries_filter.value().is_empty())
-    {
-        state.registry.registries_filter_active = false;
-        state.registry.registries_filter.reset();
-        state.registry.registries_cursor = 0;
-        return true;
-    }
-
-    if state.registry.registries_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.registry.registries_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.registry.registries_filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.registry.registries_filter,
+        &mut state.registry.registries_filter_active,
+        &mut state.registry.registries_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.registry.registries_cursor =
-                    (state.registry.registries_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.registry.registries_cursor = state.registry.registries_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.registry.registries_cursor =
-                    (state.registry.registries_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.registry.registries_cursor =
-                state.registry.registries_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.registry.registries_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.registry.registries_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.registry.registries_cursor, len) => true,
         Action::StartSearch => {
             state.registry.registries_filter.reset();
             state.registry.registries_cursor = 0;

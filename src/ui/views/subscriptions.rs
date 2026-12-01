@@ -1,13 +1,12 @@
 //! Subscription picker. Shown on first launch, and again when the user presses `s`.
 
-#![allow(dead_code, unused_variables)]
-
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use super::truncate_ellipsis;
 use crate::ui::events::Action;
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
@@ -61,17 +60,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(block, chunks[1]);
 
     if state.loading_subscriptions && state.subscriptions.is_empty() {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "loading subscriptions …",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+        super::muted_line(frame, inner, "loading subscriptions …", theme);
     } else if state.subscriptions.is_empty() {
-        let p = Paragraph::new(Line::from(Span::styled(
+        super::muted_line(
+            frame,
+            inner,
             "no subscriptions visible to this credential.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, inner);
+            theme,
+        );
     } else {
         // Carve off a top row for the `/`-search input when it's focused.
         let (search_area, list_area) = if state.subscription_filter_active {
@@ -100,6 +96,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         // follow at cursor index +1.
         let total = filtered.len() + 1;
         let cursor = state.subscription_cursor.min(total - 1);
+        let (gutter, list_area) =
+            crate::ui::rows::split_gutter(list_area, total, state.config.line_numbers);
 
         let max_name = filtered
             .iter()
@@ -140,7 +138,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
         for (i, sub) in filtered.iter().enumerate() {
             let selected = state.rows.selects(i + 1, cursor);
-            let name = truncate_right(&sub.display_name, max_name);
+            let name = truncate_ellipsis(&sub.display_name, max_name);
             let pad_name = format!("{:<width$}", name, width = max_name);
             let state_color = match sub.state.as_str() {
                 "Enabled" => theme.healthy,
@@ -179,13 +177,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         }
 
         frame.render_widget(Paragraph::new(lines), list_area);
+        crate::ui::rows::number_rows(frame, gutter, list_area, 0, (cursor, total), theme);
     }
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(footer, chunks[2]);
+    super::muted_line(frame, chunks[2], FOOTER_HINT, theme);
 }
 
 /// View-local input handler. Returns `true` if the action was consumed.
@@ -299,19 +294,6 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
         _ => false,
     }
-}
-
-fn truncate_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    if max <= 1 {
-        return "…".to_string();
-    }
-    let mut out: String = s.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

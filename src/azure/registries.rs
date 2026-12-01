@@ -27,15 +27,13 @@
 //!   truncation behaviour is deterministic — matches the precedent in
 //!   `storage.rs` / `resources.rs`.
 
-#![allow(dead_code, unused_variables)]
-
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
 
 use crate::azure::auth::{AzureAuth, SCOPE_ARM};
-use crate::azure::client::ArmClient;
+use crate::azure::client::{percent_encode_path, truncate_error_body, ArmClient};
 use crate::azure::cosmos::{build_http, send_with_retry};
 
 /// One container registry discovered via Resource Graph.
@@ -122,6 +120,9 @@ pub async fn list_registries(
     auth: &AzureAuth,
     subscription_ids: &[String],
 ) -> anyhow::Result<Vec<Registry>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::registries(subscription_ids));
+    }
     let client = ArmClient::new(auth.clone())?;
 
     let body = if subscription_ids.is_empty() {
@@ -163,6 +164,9 @@ pub async fn list_repositories(
     auth: &AzureAuth,
     registry: &Registry,
 ) -> anyhow::Result<Vec<Repository>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::repositories(registry));
+    }
     let host = registry.login_server_or_default();
     let token = acquire_acr_access_token(auth, &host, "registry:catalog:*")
         .await
@@ -206,6 +210,9 @@ pub async fn list_tags(
     registry: &Registry,
     repository: &str,
 ) -> anyhow::Result<Vec<Tag>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::tags(repository));
+    }
     let host = registry.login_server_or_default();
     let scope = format!("repository:{repository}:metadata_read");
     let token = acquire_acr_access_token(auth, &host, &scope)
@@ -213,7 +220,7 @@ pub async fn list_tags(
         .map_err(|e| classify_data_plane_error(&registry.name, &host, e))?;
     let http = build_http()?;
 
-    let repo_path = encode_repository_path(repository);
+    let repo_path = percent_encode_path(repository);
     let mut url = format!("https://{host}/v2/{repo_path}/tags/list?n={PAGE_SIZE}");
     let mut out: Vec<Tag> = Vec::new();
 
@@ -342,8 +349,6 @@ struct V2CatalogResponse {
 #[derive(Debug, Deserialize)]
 struct V2TagsResponse {
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
     tags: Option<Vec<String>>,
 }
 
@@ -420,19 +425,6 @@ pub(crate) fn parse_next_link(link_header: &str, host: &str) -> Option<String> {
         return Some(url);
     }
     None
-}
-
-fn truncate_error_body(s: &str) -> String {
-    const LIMIT: usize = 1024;
-    if s.len() <= LIMIT {
-        s.to_string()
-    } else {
-        let mut end = LIMIT;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -554,21 +546,6 @@ fn classify_data_plane_error(registry_name: &str, host: &str, e: anyhow::Error) 
         );
     }
     e
-}
-
-/// Percent-encode a Docker repository path while preserving `/` separators
-/// (multi-segment names like `team/svc` are valid in OCI / ACR).
-fn encode_repository_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        let ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
-        if ok {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -695,9 +672,9 @@ mod tests {
 
     #[test]
     fn encode_repository_preserves_slashes() {
-        assert_eq!(encode_repository_path("alpine"), "alpine");
-        assert_eq!(encode_repository_path("team/svc"), "team/svc");
-        assert_eq!(encode_repository_path("team/svc api"), "team/svc%20api");
+        assert_eq!(percent_encode_path("alpine"), "alpine");
+        assert_eq!(percent_encode_path("team/svc"), "team/svc");
+        assert_eq!(percent_encode_path("team/svc api"), "team/svc%20api");
     }
 
     #[test]
@@ -721,13 +698,5 @@ mod tests {
         );
         let msg = format!("{err}");
         assert!(msg.contains("ghost.azurecr.io"), "got: {msg}");
-    }
-
-    #[test]
-    fn truncate_error_body_bounds_oversized_strings() {
-        let big = "x".repeat(5_000);
-        let out = truncate_error_body(&big);
-        assert!(out.ends_with('…'));
-        assert!(out.chars().count() <= 1_025);
     }
 }

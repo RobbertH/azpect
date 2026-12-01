@@ -11,13 +11,11 @@
 //! because it needs auth, so this module's `handle` deliberately lets the
 //! two actions fall through to the global handler.
 
-#![allow(dead_code, unused_variables)]
-
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 use ratatui::Frame;
 
 use crate::ui::events::Action;
@@ -28,7 +26,6 @@ use crate::ui::views::storage_account_overview::human_bytes;
 
 const FOOTER_HINT: &str =
     "j/k move  Enter blobs  l access log  c size  C size all  / filter  Esc back  r refresh  y yank name  ? help";
-const HALF_PAGE: usize = 10;
 
 // Header strip is rendered by `Table::header(...)` and shares the same
 // `Constraint` array as the body cells — there is no separate `Paragraph`
@@ -85,33 +82,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         (None, inner)
     };
     if let Some(sa) = search_area {
-        let p = Paragraph::new(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.accent)),
-            Span::styled(filter_value, Style::default().fg(theme.fg)),
-            Span::styled("█", Style::default().fg(theme.accent)),
-        ]));
-        frame.render_widget(p, sa);
+        super::filter_input_line(frame, sa, filter_value, theme);
     }
 
     let Some(account) = state.storage.selected_account.as_ref() else {
-        let p = Paragraph::new(Line::from(Span::styled(
-            "no storage account selected.",
-            Style::default().fg(theme.muted),
-        )));
-        frame.render_widget(p, body_area);
+        super::muted_line(frame, body_area, "no storage account selected.", theme);
         render_footer(frame, chunks[1], theme);
         return;
     };
 
     if let Some(err) = state.storage.containers_error.get(&account.id) {
-        // `Text` keeps any line breaks from a pretty-printed JSON error body;
-        // `wrap` folds long lines so nothing runs off the right edge.
-        let p = Paragraph::new(Text::styled(
-            format!("error: {err}"),
-            Style::default().fg(theme.critical),
-        ))
-        .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
+        super::error_body(frame, body_area, err, theme);
         render_footer(frame, chunks[1], theme);
         return;
     }
@@ -120,34 +101,28 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let loading = state.storage.containers_pending.contains(&account.id);
     match containers {
         None if loading => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "loading containers …",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "loading containers …", theme);
         }
         None => {
-            let p = Paragraph::new(Line::from(Span::styled(
-                "press r to load containers.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+            super::muted_line(frame, body_area, "press r to load containers.", theme);
         }
         Some(rows) if rows.is_empty() => {
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no containers defined on this account.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) if filtered.is_empty() => {
             // Underlying list is non-empty but the active filter matched
             // nothing. Mirrors the storage-accounts no-match copy.
-            let p = Paragraph::new(Line::from(Span::styled(
+            super::muted_line(
+                frame,
+                body_area,
                 "no containers match the current filter.",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(p, body_area);
+                theme,
+            );
         }
         Some(_) => {
             let widths = [
@@ -223,11 +198,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let p = Paragraph::new(Line::from(Span::styled(
-        FOOTER_HINT,
-        Style::default().fg(theme.muted),
-    )));
-    frame.render_widget(p, area);
+    super::muted_line(frame, area, FOOTER_HINT, theme);
 }
 
 /// BLOBS / SIZE cells for one container row. Four states, per row, because
@@ -320,78 +291,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     // past the end of what's rendered. Mirrors `storage_accounts::handle`.
     let len = state.storage.filtered_containers(&account_id).len();
 
-    // While the filter input has focus, swallow most actions but let the
-    // dispatcher's filter-forwarding gate push raw chars into the buffer.
-    // Esc cancels (deactivates AND clears); Enter commits (deactivates,
-    // keeps the value). Down hands focus back to the filtered list.
-    // Esc clears the filter whether the box is still focused or it was
-    // applied then defocused (Enter / Down); only a clear list lets Esc
-    // fall through to navigation. Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.storage.containers_filter_active
-            || !state.storage.containers_filter.value().is_empty())
-    {
-        state.storage.containers_filter_active = false;
-        state.storage.containers_filter.reset();
-        state.storage.containers_cursor = 0;
-        return true;
-    }
-
-    if state.storage.containers_filter_active {
-        match action {
-            Action::OpenSelected => {
-                state.storage.containers_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.storage.containers_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    if let Some(consumed) = super::filter_keys(
+        action,
+        &mut state.storage.containers_filter,
+        &mut state.storage.containers_filter_active,
+        &mut state.storage.containers_cursor,
+    ) {
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.storage.containers_cursor =
-                    (state.storage.containers_cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.storage.containers_cursor = state.storage.containers_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.storage.containers_cursor =
-                    (state.storage.containers_cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.storage.containers_cursor =
-                state.storage.containers_cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.storage.containers_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.storage.containers_cursor = len - 1;
-            }
-            true
-        }
+        _ if super::move_cursor(action, &mut state.storage.containers_cursor, len) => true,
         Action::StartSearch => {
             state.storage.containers_filter.reset();
             state.storage.containers_cursor = 0;
@@ -426,7 +336,8 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             if let Some(name) = container_name {
                 state
                     .storage
-                    .enter_access_view(Some(name), View::StorageContainers);
+                    .access
+                    .enter(Some(name), View::StorageContainers);
                 state.view = View::StorageAccessLogs;
             }
             true
