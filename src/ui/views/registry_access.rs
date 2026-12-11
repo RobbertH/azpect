@@ -139,6 +139,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     cursor,
                     len: visible.len(),
                     view_top: &state.registry.access.view_top,
+                    starred: None,
                 },
                 state,
                 theme,

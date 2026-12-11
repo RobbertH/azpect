@@ -13,6 +13,9 @@
 //!   cycle. Views that already narrow their list with `/` keep doing so —
 //!   their handler consumes the key before this fallback sees it.
 //!
+//! Lists of named things add a `/` filter and favorites on top of this — see
+//! [`crate::ui::list_nav`].
+//!
 //! Nothing here knows a view's data model. The cursor is moved by replaying
 //! `j` / `k` through the view's own handler, and row text for searching is
 //! read back from the rendered table, so "what you search is what you see".
@@ -38,40 +41,14 @@ const TEXT_CHUNK: usize = 64;
 const TEXT_ROW_CAP: usize = 20_000;
 /// The gutter mark every table uses for its cursor row.
 const CURSOR_MARK: &str = "▍";
-
-/// Where the user is in one filterable list: the cursor row, the table's
-/// scroll offset, and the `/` filter narrowing the rows.
-#[derive(Clone, Default)]
-pub struct ListNav {
-    /// Index into the *filtered* rows.
-    pub cursor: usize,
-    /// Persisted table scroll offset, so the window only scrolls when the
-    /// cursor pushes against an edge (ratatui reconciles it during render).
-    pub view_top: Cell<usize>,
-    /// Case-insensitive filter text; empty shows every row.
-    pub filter: Input,
-    /// The filter box has focus — raw keystrokes flow into `filter`.
-    pub filter_active: bool,
-}
-
-impl ListNav {
-    /// The filter box's own keys — see [`crate::ui::views::filter_keys`].
-    pub fn filter_keys(&mut self, action: crate::ui::events::Action) -> Option<bool> {
-        crate::ui::views::filter_keys(
-            action,
-            &mut self.filter,
-            &mut self.filter_active,
-            &mut self.cursor,
-        )
-    }
-
-    /// `/`: open an empty filter box over the full list.
-    pub fn start_filter(&mut self) {
-        self.filter.reset();
-        self.cursor = 0;
-        self.filter_active = true;
-    }
-}
+/// Marks a favorite.
+const STAR: &str = "★";
+/// What a list whose rows can be starred draws left of its first column, when
+/// there is nothing to mark: room for the cursor mark, the star, and a space
+/// after each. Column headers of hand-painted lists start with this.
+pub const LIST_GUTTER: &str = "    ";
+/// Columns [`LIST_GUTTER`] takes up.
+pub const LIST_GUTTER_W: u16 = LIST_GUTTER.len() as u16;
 
 #[derive(Debug, Default)]
 pub struct RowSelect {
@@ -260,11 +237,27 @@ pub fn number_rows(
 }
 
 /// Where a table stands: the (already clamped) cursor row, how many rows it
-/// has, and the view's persisted scroll offset.
+/// has, the view's persisted scroll offset, and which rows are favorites.
 pub struct Rows<'a> {
     pub cursor: usize,
     pub len: usize,
     pub view_top: &'a Cell<usize>,
+    /// Is row `i` starred? `None` for tables whose rows can't be — they don't
+    /// spend a column on it.
+    pub starred: Option<Box<dyn Fn(usize) -> bool + 'a>>,
+}
+
+/// [`LIST_GUTTER`] filled in for one row of a hand-painted list.
+pub fn row_gutter(selected: bool, starred: bool, theme: &Theme) -> [Span<'static>; 4] {
+    [
+        Span::raw(if selected { CURSOR_MARK } else { " " }),
+        Span::raw(" "),
+        Span::styled(
+            if starred { STAR } else { " " },
+            Style::default().fg(theme.favorite),
+        ),
+        Span::raw(" "),
+    ]
 }
 
 /// Draw a list view's table in the house style — `header` over `body`, the
@@ -288,7 +281,11 @@ pub fn render_list<'a, R, W>(
     let table = Table::new(body, widths)
         .header(header)
         .row_highlight_style(theme.selection())
-        .highlight_symbol("▍ ")
+        .highlight_symbol(if at.starred.is_some() {
+            "▍   "
+        } else {
+            "▍ "
+        })
         .column_spacing(2);
     render_table(frame, area, table, at, state, theme);
 }
@@ -311,6 +308,7 @@ pub fn render_table(
         cursor,
         len,
         view_top,
+        starred,
     } = at;
     let rows = &state.rows;
     rows.track(state.view, cursor, len);
@@ -359,6 +357,18 @@ pub fn render_table(
         for i in anchor.min(cursor)..=anchor.max(cursor) {
             if let Some(y) = screen_y(i) {
                 buf.set_style(Rect::new(body.x, y, body.width, 1), sel);
+            }
+        }
+    }
+
+    // After the selection, so a star keeps its color on selected rows.
+    if let Some(starred) = starred.filter(|_| body.width > LIST_GUTTER_W) {
+        for i in ts.offset()..len {
+            let Some(y) = screen_y(i) else {
+                break;
+            };
+            if starred(i) {
+                buf[(body.x + 2, y)].set_symbol(STAR).set_fg(theme.favorite);
             }
         }
     }
@@ -524,6 +534,7 @@ mod tests {
                 cursor,
                 len: n,
                 view_top: top,
+                starred: None,
             };
             render_table(f, f.area(), table(n), at, state, &theme)
         })

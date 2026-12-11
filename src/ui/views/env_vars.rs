@@ -419,7 +419,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        s.list_cursor = 0;
+        s.resources_nav.cursor = 0;
         s.view = View::EnvVars;
         match kind {
             ResourceKind::FunctionApp => {

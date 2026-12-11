@@ -324,7 +324,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::AppGatewayBackends;
         state
     }

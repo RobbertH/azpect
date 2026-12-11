@@ -23,7 +23,7 @@ use crate::ui::state::{AppState, KeyVaultCache, SecretRevealStatus, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter/x reveal  l access log  Tab toggle kind  / filter  Esc back  r refresh  y yank name  o portal  ? help";
+    "j/k move  Enter/x reveal  l access log  Tab toggle kind  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  o portal  ? help";
 const HALF_PAGE: usize = 10;
 
 /// Items expiring within this window are flagged red. Matches typical secret
@@ -37,8 +37,7 @@ const SOON_EXPIRY: Duration = Duration::days(90);
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.key_vault.items_nav.filter.value();
-    let filter_active = state.key_vault.items_nav.filter_active;
+    let nav = &state.key_vault.items_nav;
     let kind = state.key_vault.items_kind;
     let cache_key = state
         .key_vault
@@ -50,10 +49,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .and_then(|k| state.key_vault.items.get(k))
         .map(|v| v.len());
     let filtered: Vec<&KeyVaultItem> = match state.key_vault.selected_vault.as_ref() {
-        Some(v) => state.key_vault.filtered_items(&v.id),
+        Some(v) => state.key_vault.filtered_items(&v.id, &state.config),
         None => Vec::new(),
     };
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let kind_label = match kind {
         ItemKind::Secret => "secrets",
         ItemKind::Certificate => "certificates",
@@ -64,10 +63,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled("[Tab: switch]", Style::default().fg(theme.muted)),
         Span::raw(" "),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(key) = cache_key else {
         super::muted_line(frame, body_area, "no vault selected.", theme);
@@ -104,12 +103,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                format!("no {kind_label} match the current filter."),
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note(kind_label), theme);
         }
         Some(_) => {
             let now = Utc::now();
@@ -130,7 +124,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             let header_row = Row::new(vec!["NAME", "ENABLED", "EXPIRES", "UPDATED", "TYPE"])
                 .style(theme.table_header());
 
-            let cursor = state.key_vault.items_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|item| build_row(item, now, theme))
@@ -144,11 +137,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.key_vault.items_nav.view_top,
-                },
+                nav.rows(&filtered, &key, &state.config),
                 state,
                 theme,
             );
@@ -226,8 +215,7 @@ fn toggle_kind(state: &mut AppState) {
         ItemKind::Secret => ItemKind::Certificate,
         ItemKind::Certificate => ItemKind::Secret,
     };
-    state.key_vault.items_nav.cursor = 0;
-    state.key_vault.items_nav.filter = tui_input::Input::default();
+    state.key_vault.items_nav.reset();
 }
 
 /// Yank target for the items view: the selected item's name. The vault URI
@@ -236,7 +224,7 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     let vault = state.key_vault.selected_vault.as_ref()?;
     let item = state
         .key_vault
-        .filtered_items(&vault.id)
+        .filtered_items(&vault.id, &state.config)
         .get(state.key_vault.items_nav.cursor)
         .copied()?;
     Some(item.name.clone())
@@ -284,18 +272,21 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     else {
         return false;
     };
-    let len = state.key_vault.filtered_items(&vault_id).len();
 
-    if let Some(consumed) = state.key_vault.items_nav.filter_keys(action) {
+    let filtered = state.key_vault.filtered_items(&vault_id, &state.config);
+    let at = state.key_vault.items_nav.at(
+        &filtered,
+        &KeyVaultCache::items_key(&vault_id, state.key_vault.items_kind),
+    );
+    if let Some(consumed) = state
+        .key_vault
+        .items_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.key_vault.items_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.key_vault.items_nav.start_filter();
-            true
-        }
         Action::NextPanel | Action::PrevPanel => {
             toggle_kind(state);
             true
@@ -311,7 +302,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 .and_then(|vault_id| {
                     state
                         .key_vault
-                        .filtered_items(&vault_id)
+                        .filtered_items(&vault_id, &state.config)
                         .get(state.key_vault.items_nav.cursor)
                         .map(|item| crate::azure::key_vault_logs::ItemScope {
                             kind_segment: item.kind.path_segment().to_string(),

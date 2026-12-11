@@ -35,8 +35,11 @@ pub struct Config {
     #[serde(default)]
     pub last_category: Option<String>,
 
-    /// Full Azure resource IDs (`/subscriptions/.../resourceGroups/.../providers/...`).
-    /// Stored as IDs because they are stable and globally unique.
+    /// Starred rows, from every list that has them: full Azure resource IDs
+    /// (`/subscriptions/.../resourceGroups/.../providers/...`), or for things
+    /// without one (a blob, an image tag, …) their name qualified by what they
+    /// live in. Stored as IDs because they are stable and globally unique —
+    /// see `ui::list_nav::Starrable`.
     #[serde(default)]
     pub favorites: Vec<String>,
 
@@ -105,17 +108,17 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn is_favorite(&self, resource_id: &str) -> bool {
-        self.favorites.iter().any(|id| id == resource_id)
+    pub fn is_favorite(&self, star_id: &str) -> bool {
+        self.favorites.iter().any(|id| id == star_id)
     }
 
     /// Returns `true` if the favorite was added (false if it was already present and got removed).
-    pub fn toggle_favorite(&mut self, resource_id: &str) -> bool {
-        if let Some(pos) = self.favorites.iter().position(|id| id == resource_id) {
+    pub fn toggle_favorite(&mut self, star_id: &str) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|id| id == star_id) {
             self.favorites.remove(pos);
             false
         } else {
-            self.favorites.push(resource_id.to_string());
+            self.favorites.push(star_id.to_string());
             true
         }
     }

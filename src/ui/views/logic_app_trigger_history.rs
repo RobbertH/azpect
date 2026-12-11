@@ -98,6 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     cursor,
                     len: rows.len(),
                     view_top: &state.logic_apps.trigger_history_view_top,
+                    starred: None,
                 },
                 state,
                 theme,

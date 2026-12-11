@@ -23,13 +23,12 @@ use crate::ui::theme::Theme;
 use crate::ui::views::detail::format_count;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter peek messages  / filter  Esc back  r refresh  y yank name  ? help";
+    "j/k move  Enter peek messages  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.storage.queues_nav.filter.value();
-    let filter_active = state.storage.queues_nav.filter_active;
+    let nav = &state.storage.queues_nav;
     let listing = state
         .storage
         .selected_account
@@ -39,21 +38,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .storage
         .selected_account
         .as_ref()
-        .map(|a| state.storage.filtered_queues(&a.id))
+        .map(|a| state.storage.filtered_queues(&a.id, &state.config))
         .unwrap_or_default();
-    let count_label = match listing.map(|l| l.queues.len()) {
-        Some(t) if !filter_value.is_empty() => format!("· {} of {} ", filtered.len(), t),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = nav.count_label(listing.map(|l| l.queues.len()), filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" queues ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(account) = state.storage.selected_account.as_ref() else {
         super::muted_line(frame, body_area, "no storage account selected.", theme);
@@ -79,12 +74,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(frame, body_area, "no queues on this account.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no queues match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("queues"), theme);
         }
         Some(l) => {
             // Counts failed: say why above the table (2 rows so the role hint
@@ -103,7 +93,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 }
                 _ => body_area,
             };
-            render_table(frame, table_area, &filtered, state, theme);
+            render_table(frame, table_area, &filtered, &account.id, state, theme);
         }
     }
 
@@ -114,6 +104,7 @@ fn render_table(
     frame: &mut Frame,
     area: Rect,
     queues: &[&StorageQueue],
+    account_id: &str,
     state: &AppState,
     theme: &Theme,
 ) {
@@ -153,18 +144,16 @@ fn render_table(
         })
         .collect();
 
-    let cursor = state.storage.queues_nav.cursor.min(queues.len() - 1);
     crate::ui::rows::render_list(
         frame,
         area,
         header_row,
         body_rows,
         widths,
-        crate::ui::rows::Rows {
-            cursor,
-            len: queues.len(),
-            view_top: &state.storage.queues_nav.view_top,
-        },
+        state
+            .storage
+            .queues_nav
+            .rows(queues, account_id, &state.config),
         state,
         theme,
     );
@@ -191,20 +180,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         return false;
     };
 
-    // Navigation operates on the filtered slice so the cursor never points
-    // past the end of what's rendered.
-    let len = state.storage.filtered_queues(&account_id).len();
-
-    if let Some(consumed) = state.storage.queues_nav.filter_keys(action) {
+    let filtered = state.storage.filtered_queues(&account_id, &state.config);
+    let at = state.storage.queues_nav.at(&filtered, &account_id);
+    if let Some(consumed) = state
+        .storage
+        .queues_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.queues_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.storage.queues_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             if let Some(name) = selected_queue_name(state, &account_id) {
                 state.storage.selected_queue = Some(name);
@@ -222,7 +208,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
 fn selected_queue_name(state: &AppState, account_id: &str) -> Option<String> {
     state
         .storage
-        .filtered_queues(account_id)
+        .filtered_queues(account_id, &state.config)
         .get(state.storage.queues_nav.cursor)
         .map(|q| q.name.clone())
 }

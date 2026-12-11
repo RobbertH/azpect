@@ -130,6 +130,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 cursor,
                 len: rows.len(),
                 view_top: &state.logic_apps.actions_view_top,
+                starred: None,
             },
             state,
             theme,

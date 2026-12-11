@@ -2201,7 +2201,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 .map(|r| r.kind == ResourceKind::Apim)
                 .unwrap_or(false);
             if is_apim {
-                state.apim.apis_nav.cursor = 0;
+                state.apim.apis_nav.reset();
                 state.apim.selected_api_id = None;
                 state.view = View::ApimApis;
                 return true;
@@ -2475,7 +2475,7 @@ mod tests {
         let mut res = r();
         res.kind = ResourceKind::ContainerApp;
         state.resources = vec![res.clone()];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         // Both caches present so the CA meta block (incl. the network row) builds.
         state
             .revision_meta
@@ -2581,7 +2581,7 @@ mod tests {
             &["20.1.2.3"],
             &["10.0.0.4"],
         )];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::Detail;
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let s = format!("{:?}", term.backend().buffer());
@@ -3353,7 +3353,7 @@ mod tests {
     fn fixture_no_metrics() -> AppState {
         let mut s = AppState::new(Config::default());
         s.resources = vec![r()];
-        s.list_cursor = 0;
+        s.resources_nav.cursor = 0;
         s.view = View::Detail;
         s
     }

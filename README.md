@@ -41,6 +41,10 @@ window) is stored under `${XDG_CONFIG_HOME:-~/.config}/azpect/config.toml`.
 The file is created on first run. On launch azpect reopens the top-level
 section (apis, storage, registries, …) you were in when you last quit.
 
+In every list of named things — resources, storage accounts, queues, blobs,
+secrets, … — `f` stars the row under the cursor and `F` shows only the
+starred ones.
+
 Line numbers are off by default. `:set number` (or `:set nu`) shows them,
 `:set nonumber` hides them, `:set number!` toggles; the choice is saved as
 `line_numbers` in the config file. `:N` jumps to line N either way.

@@ -323,16 +323,14 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     match action {
         Action::OpenSelected => {
             if state.storage.selected_account.is_some() {
-                state.storage.containers_nav.cursor = 0;
-                state.storage.containers_nav.filter = tui_input::Input::default();
+                state.storage.containers_nav.reset();
                 state.view = View::StorageContainers;
             }
             true
         }
         Action::OpenQueues => {
             if state.storage.selected_account.is_some() {
-                state.storage.queues_nav.cursor = 0;
-                state.storage.queues_nav.filter = tui_input::Input::default();
+                state.storage.queues_nav.reset();
                 state.view = View::StorageQueues;
             }
             true

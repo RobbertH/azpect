@@ -11,17 +11,17 @@ use ratatui::Frame;
 
 use crate::azure::service_bus::ServiceBusSubscription;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{AppState, ServiceBusCache};
 use crate::ui::theme::Theme;
 
-const FOOTER_HINT: &str = "j/k move  / filter  Esc back  r refresh  y yank name  o portal  ? help";
-const HALF_PAGE: usize = 10;
+const FOOTER_HINT: &str =
+    "j/k move  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  o portal  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.service_bus.subscriptions_nav.filter.value();
-    let filter_active = state.service_bus.subscriptions_nav.filter_active;
+    let nav = &state.service_bus.subscriptions_nav;
 
     let cache_key = match (
         state.service_bus.selected_namespace.as_ref(),
@@ -38,10 +38,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         state.service_bus.selected_namespace.as_ref(),
         state.service_bus.selected_topic.as_deref(),
     ) {
-        (Some(ns), Some(topic)) => state.service_bus.filtered_subscriptions(&ns.id, topic),
+        (Some(ns), Some(topic)) => {
+            state
+                .service_bus
+                .filtered_subscriptions(&ns.id, topic, &state.config)
+        }
         _ => Vec::new(),
     };
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let topic_label = state
         .service_bus
         .selected_topic
@@ -51,10 +55,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Span::styled(format!(" {topic_label} "), Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(key) = cache_key else {
         super::muted_line(frame, body_area, "no topic selected.", theme);
@@ -81,12 +85,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             render_msg(frame, body_area, theme, "no subscriptions on this topic.");
         }
         Some(_) if filtered.is_empty() => {
-            render_msg(
-                frame,
-                body_area,
-                theme,
-                "no subscriptions match the current filter.",
-            );
+            render_msg(frame, body_area, theme, &nav.empty_note("subscriptions"));
         }
         Some(_) => {
             let name_w = filtered
@@ -116,11 +115,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             ])
             .style(theme.table_header());
 
-            let cursor = state
-                .service_bus
-                .subscriptions_nav
-                .cursor
-                .min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered.iter().map(|s| build_row(s, theme)).collect();
 
             // Offset persisted across frames so the window only scrolls when the
@@ -131,11 +125,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.service_bus.subscriptions_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -198,59 +188,16 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     ) else {
         return false;
     };
-    let len = state
+
+    let filtered = state
         .service_bus
-        .filtered_subscriptions(&ns_id, &topic)
-        .len();
-
-    if let Some(consumed) = state.service_bus.subscriptions_nav.filter_keys(action) {
-        return consumed;
-    }
-
-    match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.service_bus.subscriptions_nav.cursor =
-                    (state.service_bus.subscriptions_nav.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.service_bus.subscriptions_nav.cursor =
-                state.service_bus.subscriptions_nav.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.service_bus.subscriptions_nav.cursor =
-                    (state.service_bus.subscriptions_nav.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.service_bus.subscriptions_nav.cursor = state
-                .service_bus
-                .subscriptions_nav
-                .cursor
-                .saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.service_bus.subscriptions_nav.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.service_bus.subscriptions_nav.cursor = len - 1;
-            }
-            true
-        }
-        Action::StartSearch => {
-            state.service_bus.subscriptions_nav.start_filter();
-            true
-        }
-        _ => false,
-    }
+        .filtered_subscriptions(&ns_id, &topic, &state.config);
+    let at = state.service_bus.subscriptions_nav.at(&filtered, OWN_ID);
+    state
+        .service_bus
+        .subscriptions_nav
+        .handle(action, at, &mut state.config)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

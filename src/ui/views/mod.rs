@@ -108,16 +108,6 @@ pub(crate) fn move_cursor(
     true
 }
 
-/// A list title's row count: `· 3 of 12 ` while a filter narrows it, `· 12 `
-/// otherwise, nothing before the first load.
-pub(crate) fn count_label(total: Option<usize>, shown: usize, filter: &str) -> String {
-    match total {
-        Some(t) if !filter.is_empty() => format!("· {shown} of {t} "),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    }
-}
-
 /// Add the `/filter ` chip to a title while the filter is focused or set.
 pub(crate) fn push_filter_chip(
     title: &mut Vec<Span<'_>>,
@@ -147,24 +137,6 @@ pub(crate) fn titled_block(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     inner
-}
-
-/// While the filter box has focus, draw it on the first row of `inner`.
-/// Returns what is left for the list body.
-pub(crate) fn filter_box(
-    frame: &mut ratatui::Frame,
-    inner: ratatui::layout::Rect,
-    active: bool,
-    filter: &str,
-    theme: &Theme,
-) -> ratatui::layout::Rect {
-    use ratatui::layout::{Constraint, Layout};
-    if !active {
-        return inner;
-    }
-    let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-    filter_input_line(frame, parts[0], filter, theme);
-    parts[1]
 }
 
 /// One muted line filling `area` — a view's loading / empty / hint state.
@@ -303,9 +275,9 @@ pub(crate) fn col_width(header: &str, longest_value: u16, cap: u16) -> u16 {
 }
 
 pub(crate) fn name_col_width(area_width: u16, fixed_w: u16, n_cols: u16, longest: u16) -> u16 {
-    // Chrome the table eats before columns: the selection symbol ("▍ ", 2 cols)
-    // plus 2 cols of spacing between each adjacent column.
-    let chrome = 2 + 2 * n_cols.saturating_sub(1);
+    // Chrome the table eats before columns: the cursor / star gutter plus
+    // 2 cols of spacing between each adjacent column.
+    let chrome = crate::ui::rows::LIST_GUTTER_W + 2 * n_cols.saturating_sub(1);
     let budget = area_width.saturating_sub(fixed_w + chrome);
     longest.min(budget).max(4)
 }
@@ -485,7 +457,7 @@ mod tests {
     #[test]
     fn name_col_width_uses_longest_when_room() {
         // Wide terminal: NAME gets the full longest name, no shrink.
-        // 7 cols → chrome = 2 + 2*6 = 14. 200 - (89 + 14) = 97 budget ≥ 26.
+        // 7 cols → chrome = 4 + 2*6 = 16. 200 - (89 + 16) = 95 budget ≥ 26.
         assert_eq!(name_col_width(200, 89, 7, 26), 26);
     }
 
@@ -493,8 +465,8 @@ mod tests {
     fn name_col_width_shrinks_to_budget_on_narrow_terminal() {
         // Narrow terminal: budget falls below the longest name, so NAME is
         // capped (and the caller truncates the cell with an ellipsis).
-        // 120 - (89 + 14) = 17 budget < 26.
-        assert_eq!(name_col_width(120, 89, 7, 26), 17);
+        // 120 - (89 + 16) = 15 budget < 26.
+        assert_eq!(name_col_width(120, 89, 7, 26), 15);
     }
 
     #[test]

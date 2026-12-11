@@ -1,4 +1,4 @@
-//! Resource list with fuzzy filter, favorites toggle, and a per-row health badge.
+//! Resource list with fuzzy filter and a per-row health badge.
 
 use chrono::{DateTime, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,6 +12,8 @@ use crate::azure::health::{derive, HealthStatus};
 use crate::azure::logs::supports_logs;
 use crate::azure::resources::{Resource, ResourceKind};
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
+use crate::ui::rows::{row_gutter, LIST_GUTTER};
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
@@ -55,16 +57,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // All status info (count, filter, favorites flag) folds into the block
     // title so it shares a line with the border instead of consuming its own
     // row. The breadcrumb at the very top of the screen already names the view.
+    let nav = &state.resources_nav;
+    let filtered = state.filtered_resources();
     let mut title_spans: Vec<Span> = vec![Span::styled(
         " api resources ",
         Style::default().fg(theme.fg),
     )];
     title_spans.push(Span::styled(
-        format!(
-            "· {} of {} ",
-            state.filtered_resources().len(),
-            state.resources.len()
-        ),
+        format!("· {} of {} ", filtered.len(), state.resources.len()),
         Style::default().fg(theme.muted),
     ));
     // Freshness indicator: "updating…" while a (re)load is in flight, otherwise
@@ -92,43 +92,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Style::default().fg(theme.accent),
         ));
     }
-    if state.favorites_only {
-        title_spans.push(Span::styled(
-            "★ favorites ",
-            Style::default().fg(theme.favorite),
-        ));
-    }
-    if state.list_filter_active || !state.list_filter.value().is_empty() {
-        title_spans.push(Span::styled(
-            format!("/{} ", state.list_filter.value()),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
-
-    // Optionally split off a top row for the search input.
-    let (search_area, list_area) = if state.list_filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, state.list_filter.value(), theme);
-    }
-
-    let filtered = state.filtered_resources();
+    let list_area = nav.filter_box(frame, inner, theme);
 
     if state.loading_resources && filtered.is_empty() {
         super::muted_line(frame, list_area, "loading api resources …", theme);
     } else if filtered.is_empty() {
-        let msg = if state.favorites_only {
-            "no favorites in this subscription. press f on a row to add one."
-        } else if !state.list_filter.value().is_empty() {
-            "no api resources match the current filter."
+        let msg = if nav.is_narrowed() {
+            nav.empty_note("api resources")
         } else {
-            "no Function Apps, APIM instances, or Container Apps found."
+            "no Function Apps, APIM instances, or Container Apps found.".to_string()
         };
         super::muted_line(frame, list_area, msg, theme);
     } else {
@@ -158,7 +132,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 )
             };
             let mut header_spans = vec![
-                Span::raw("    "), // selection prefix (2) + favorite glyph + space (2)
+                Span::raw(LIST_GUTTER),
                 hdr("NAME", max_name),
                 Span::raw("  "),
                 hdr("KIND", KIND_COL_WIDTH),
@@ -185,12 +159,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             frame.render_widget(Paragraph::new(Line::from(header_spans)), ha);
         }
 
-        let cursor = state.list_cursor.min(filtered.len() - 1);
+        let cursor = state.resources_nav.cursor.min(filtered.len() - 1);
         state
             .rows
             .track(crate::ui::state::View::List, cursor, filtered.len());
         let visible = body_area.height as usize;
-        let scroll = edge_scroll(&state.list_view_top, cursor, filtered.len(), visible);
+        let scroll = edge_scroll(
+            &state.resources_nav.view_top,
+            cursor,
+            filtered.len(),
+            visible,
+        );
         // Published for the post-draw decoration sweep (`app::sweep_visible_list_decorations`).
         state.list_visible_rows.set(visible);
 
@@ -205,12 +184,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .take(visible)
             .map(|(i, r)| {
                 let selected = state.rows.selects(i, cursor);
-                let fav_glyph = if state.config.is_favorite(&r.id) {
-                    Span::styled("★", Style::default().fg(theme.favorite))
-                } else {
-                    Span::raw(" ")
-                };
-
                 let name = format!(
                     "{:<width$}",
                     truncate_ellipsis(&r.name, max_name),
@@ -247,10 +220,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 let (modified_text, modified_color) = date_cell(r.modified_at.as_ref(), now, theme);
                 let modified = format!("{modified_text:<DATE_COL_WIDTH$}");
 
-                let mut spans = vec![
-                    Span::raw(if selected { "▍ " } else { "  " }),
-                    fav_glyph,
-                    Span::raw(" "),
+                let starred = state.config.is_favorite(&r.id);
+                let mut spans = row_gutter(selected, starred, theme).to_vec();
+                spans.extend([
                     Span::styled(name, Style::default().fg(theme.fg)),
                     Span::raw("  "),
                     Span::styled(kind_tag, Style::default().fg(theme.accent)),
@@ -267,7 +239,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                     Span::styled(version, Style::default().fg(theme.fg)),
                     Span::raw("  "),
                     Span::styled(rg, Style::default().fg(theme.muted)),
-                ];
+                ]);
 
                 if show_sub {
                     // Resolve to display name; fall back to the raw id until the
@@ -598,13 +570,13 @@ fn flex_widths(
     let mut sub = SUB_COL_WIDTH;
     let mut network = NETWORK_COL_WIDTH;
 
-    // Everything in a row besides the five flexible columns: the selection /
-    // favorite prefix (4), the gap after NAME, KIND with its trailing gap,
+    // Everything in a row besides the five flexible columns: the cursor /
+    // star gutter, the gap after NAME, KIND with its trailing gap,
     // the badge + STATUS + 5xx block including its trailing gap (16), the
     // gaps after VERSION / RESOURCE GROUP / NETWORK, the extra gap before
     // SUBSCRIPTION when shown, and the two trailing date columns (CREATED +
     // MODIFIED), each with its leading gap.
-    let fixed = 4
+    let fixed = LIST_GUTTER.len()
         + 2
         + KIND_COL_WIDTH
         + 2
@@ -674,50 +646,12 @@ fn clip_spans_to_width(
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let filtered_len = state.filtered_resources().len();
-
-    // Esc clears the search filter — whether the box is still focused or the
-    // filter was applied then defocused (via Enter/Down) — and returns to the
-    // full list. Only an already-clear list lets Esc fall through to navigation.
-    if matches!(action, Action::Back)
-        && (state.list_filter_active || !state.list_filter.value().is_empty())
-    {
-        state.list_filter_active = false;
-        state.list_filter.reset();
-        state.list_cursor = 0;
-        return true;
-    }
-
-    // While the search box is active, swallow nav/special actions and let Lane 3
-    // forward raw key events into `list_filter` for editing. The set we still
-    // handle here is limited to ones that should affect the underlying list.
-    if state.list_filter_active {
-        match action {
-            Action::OpenSelected => {
-                // Vim-style: first Enter just defocuses the search box and hands
-                // control to the filtered list. A second Enter (handled below)
-                // opens the highlighted row.
-                state.list_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                // Vim-style: Down hands focus to the filtered list.
-                state.list_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+    let at = state.resources_nav.at(&state.filtered_resources(), OWN_ID);
+    if let Some(consumed) = state.resources_nav.handle(action, at, &mut state.config) {
+        return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.list_cursor, filtered_len) => true,
         Action::OpenSelected => {
             // Most kinds open the generic Detail view; Application Gateways
             // skip that level and land directly on their backend-pools view,
@@ -757,24 +691,6 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                     state.set_status("logs are not supported for this resource type");
                 }
             }
-            true
-        }
-        Action::ToggleFavorite => {
-            if let Some(sel) = state.selected_resource() {
-                let id = sel.id.clone();
-                state.config.toggle_favorite(&id);
-            }
-            true
-        }
-        Action::ToggleFavoritesOnly => {
-            state.favorites_only = !state.favorites_only;
-            state.list_cursor = 0;
-            true
-        }
-        Action::StartSearch => {
-            state.list_filter.reset();
-            state.list_cursor = 0;
-            state.list_filter_active = true;
             true
         }
         _ => false,
@@ -833,26 +749,26 @@ mod tests {
 
         // First frame pins the window to the top.
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        assert_eq!(state.list_view_top.get(), 0);
+        assert_eq!(state.resources_nav.view_top.get(), 0);
 
         // Drive the cursor past the bottom edge: the window follows it down.
         for _ in 0..30 {
             handle(Action::MoveDown, &mut state);
         }
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        let top = state.list_view_top.get();
+        let top = state.resources_nav.view_top.get();
         assert!(top > 0, "window should have scrolled down, top={top}");
 
         // Stepping back up from the bottom edge must NOT scroll — the cursor
         // moves freely inside the window until it pushes against the top.
         handle(Action::MoveUp, &mut state);
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        assert_eq!(state.list_view_top.get(), top);
+        assert_eq!(state.resources_nav.view_top.get(), top);
 
         // Jumping to the top pushes the edge → window follows back to row 0.
         handle(Action::GotoTop, &mut state);
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
-        assert_eq!(state.list_view_top.get(), 0);
+        assert_eq!(state.resources_nav.view_top.get(), 0);
     }
 
     #[test]
@@ -1471,7 +1387,7 @@ mod tests {
         let backend = TestBackend::new(100, 12);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.list_filter_active = true;
+        state.resources_nav.filter_active = true;
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let s = format!("{:?}", term.backend().buffer());
         assert!(s.contains(">"));
@@ -1480,12 +1396,12 @@ mod tests {
     #[test]
     fn start_search_discards_committed_filter() {
         let mut state = fixture();
-        state.list_filter = "alpha".into();
-        state.list_cursor = 1;
+        state.resources_nav.filter = "alpha".into();
+        state.resources_nav.cursor = 1;
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.list_filter_active);
-        assert_eq!(state.list_filter.value(), "");
-        assert_eq!(state.list_cursor, 0);
+        assert!(state.resources_nav.filter_active);
+        assert_eq!(state.resources_nav.filter.value(), "");
+        assert_eq!(state.resources_nav.cursor, 0);
     }
 
     #[test]
@@ -1501,13 +1417,13 @@ mod tests {
     fn navigation_clamped() {
         let mut state = fixture();
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.list_cursor, 1);
+        assert_eq!(state.resources_nav.cursor, 1);
         assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.list_cursor, 2);
+        assert_eq!(state.resources_nav.cursor, 2);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.list_cursor, 2);
+        assert_eq!(state.resources_nav.cursor, 2);
         assert!(handle(Action::GotoTop, &mut state));
-        assert_eq!(state.list_cursor, 0);
+        assert_eq!(state.resources_nav.cursor, 0);
     }
 
     #[test]
@@ -1525,7 +1441,7 @@ mod tests {
         let mut state = fixture();
         state.view = View::List;
         // cursor 1 is APIM — its gateway request logs are supported.
-        state.list_cursor = 1;
+        state.resources_nav.cursor = 1;
         assert!(handle(Action::OpenLogs, &mut state));
         assert_eq!(state.view, View::Logs);
     }
@@ -1537,7 +1453,7 @@ mod tests {
         // Application Gateway has no log template — opening logs must no-op
         // with a status message rather than transition.
         state.resources[1].kind = ResourceKind::AppGateway;
-        state.list_cursor = 1;
+        state.resources_nav.cursor = 1;
         assert!(handle(Action::OpenLogs, &mut state));
         assert_eq!(state.view, View::List);
         assert!(state.status_message.is_some());
@@ -1546,41 +1462,41 @@ mod tests {
     #[test]
     fn open_logs_allows_function_app() {
         let mut state = fixture();
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         assert!(handle(Action::OpenLogs, &mut state));
         assert_eq!(state.view, View::Logs);
     }
 
     #[test]
     fn open_logs_preserves_list_cursor() {
-        // Regression: previously, OpenLogs reset list_cursor to 0, which caused
+        // Regression: previously, OpenLogs reset resources_nav.cursor to 0, which caused
         // the Logs view to dispatch loads against filtered_resources[0] instead
         // of the user's highlighted row. The cursor must survive the trip.
         let mut state = fixture();
         // cursor 2 -> gamma-ctra (ContainerApp, supports logs)
-        state.list_cursor = 2;
+        state.resources_nav.cursor = 2;
         assert!(handle(Action::OpenLogs, &mut state));
         assert_eq!(state.view, View::Logs);
-        assert_eq!(state.list_cursor, 2);
+        assert_eq!(state.resources_nav.cursor, 2);
     }
 
     #[test]
     fn start_search_sets_flag() {
         let mut state = fixture();
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.list_filter_active);
+        assert!(state.resources_nav.filter_active);
     }
 
     #[test]
     fn esc_clears_active_filter() {
         let mut state = fixture();
-        state.list_filter = tui_input::Input::new("beta".to_string());
-        state.list_filter_active = true;
-        state.list_cursor = 1;
+        state.resources_nav.filter = tui_input::Input::new("beta".to_string());
+        state.resources_nav.filter_active = true;
+        state.resources_nav.cursor = 1;
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.list_filter_active);
-        assert_eq!(state.list_filter.value(), "");
-        assert_eq!(state.list_cursor, 0);
+        assert!(!state.resources_nav.filter_active);
+        assert_eq!(state.resources_nav.filter.value(), "");
+        assert_eq!(state.resources_nav.cursor, 0);
     }
 
     #[test]
@@ -1588,10 +1504,10 @@ mod tests {
         // /foo, Enter to browse (defocus), then Esc should still clear the filter
         // rather than navigating away.
         let mut state = fixture();
-        state.list_filter = tui_input::Input::new("beta".to_string());
-        state.list_filter_active = false;
+        state.resources_nav.filter = tui_input::Input::new("beta".to_string());
+        state.resources_nav.filter_active = false;
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.list_filter.value(), "");
+        assert_eq!(state.resources_nav.filter.value(), "");
     }
 
     #[test]
@@ -1606,7 +1522,7 @@ mod tests {
     fn favorites_only_toggle() {
         let mut state = fixture();
         assert!(handle(Action::ToggleFavoritesOnly, &mut state));
-        assert!(state.favorites_only);
+        assert!(state.resources_nav.favorites_only);
     }
 
     #[test]
@@ -1620,28 +1536,28 @@ mod tests {
         let mut state = fixture();
         // Filter to a single match ("beta-apim" at full index 1) so the full
         // and filtered index spaces diverge.
-        state.list_filter = tui_input::Input::new("beta".to_string());
+        state.resources_nav.filter = tui_input::Input::new("beta".to_string());
         assert_eq!(state.filtered_resources().len(), 1);
 
         // Anchor on the resource at full index 2, which is *not* in the
         // filtered set: the cursor must clamp to the single filtered row, not
         // jump to full index 2 (which would render as a bottom-clamped ghost).
-        state.list_cursor = 99;
+        state.resources_nav.cursor = 99;
         state.restore_list_cursor(Some("/r/three"));
-        assert_eq!(state.list_cursor, 0);
+        assert_eq!(state.resources_nav.cursor, 0);
         assert!(state.selected_resource().is_some());
 
         // Anchor on the resource that *is* in the filtered set → restore to its
         // filtered index (0 here), regardless of its full-list index (1).
-        state.list_cursor = 99;
+        state.resources_nav.cursor = 99;
         state.restore_list_cursor(Some("/r/two"));
-        assert_eq!(state.list_cursor, 0);
+        assert_eq!(state.resources_nav.cursor, 0);
 
         // No filter, no anchor: a stale out-of-range cursor still clamps to the
         // last row of the full list.
-        state.list_filter.reset();
-        state.list_cursor = 99;
+        state.resources_nav.filter.reset();
+        state.resources_nav.cursor = 99;
         state.restore_list_cursor(None);
-        assert_eq!(state.list_cursor, state.resources.len() - 1);
+        assert_eq!(state.resources_nav.cursor, state.resources.len() - 1);
     }
 }

@@ -8,11 +8,13 @@ use ratatui::Frame;
 
 use super::truncate_ellipsis;
 use crate::ui::events::Action;
+use crate::ui::list_nav::{ListAt, Starrable, OWN_ID};
+use crate::ui::rows::{row_gutter, LIST_GUTTER};
 use crate::ui::state::AppState;
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  / search  Enter select  y yank id  o portal  r refresh  ? help  Esc quit";
+    "j/k move  f fav  F favs-only  / search  Enter select  y yank id  o portal  r refresh  ? help  Esc quit";
 
 /// Label for the synthetic top row that clears the subscription filter.
 const ALL_LABEL: &str = "All subscriptions";
@@ -25,6 +27,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     ])
     .split(area);
 
+    let nav = &state.subscriptions_nav;
+
     // Header
     let mut header_spans = vec![
         Span::styled(
@@ -34,18 +38,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("· {}", state.subscriptions.len()),
+            format!("· {}  ", state.subscriptions.len()),
             Style::default().fg(theme.muted),
         ),
     ];
-    // Active or non-empty `/`-search: echo the query as a chip, matching the
-    // resource list's header treatment.
-    if state.subscription_filter_active || !state.subscription_filter.value().is_empty() {
-        header_spans.push(Span::styled(
-            format!("  /{} ", state.subscription_filter.value()),
-            Style::default().fg(theme.accent),
-        ));
-    }
+    nav.push_chips(&mut header_spans, theme);
     frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
 
     // Body: list inside a bordered block.
@@ -69,33 +66,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             theme,
         );
     } else {
-        // Carve off a top row for the `/`-search input when it's focused.
-        let (search_area, list_area) = if state.subscription_filter_active {
-            let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-            (Some(parts[0]), parts[1])
-        } else {
-            (None, inner)
-        };
-        if let Some(sa) = search_area {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("> ", Style::default().fg(theme.accent)),
-                    Span::styled(
-                        state.subscription_filter.value(),
-                        Style::default().fg(theme.fg),
-                    ),
-                    Span::styled("█", Style::default().fg(theme.accent)),
-                ])),
-                sa,
-            );
-        }
-
+        let list_area = nav.filter_box(frame, inner, theme);
         let filtered = state.filtered_subscription_list();
         // Row 0 is the synthetic "All subscriptions" scope (always shown — it's
         // the scope-reset, not a filterable row); the matching subscriptions
         // follow at cursor index +1.
         let total = filtered.len() + 1;
-        let cursor = state.subscription_cursor.min(total - 1);
+        let cursor = state.subscriptions_nav.cursor.min(total - 1);
         let (gutter, list_area) =
             crate::ui::rows::split_gutter(list_area, total, state.config.line_numbers);
 
@@ -118,13 +95,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
             let selected = state.rows.selects(0, cursor);
             let pad = format!("{:<width$}", ALL_LABEL, width = max_name);
-            let mut spans = vec![
-                Span::raw(if selected { " ▍ " } else { "   " }),
-                Span::styled(
-                    pad,
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-            ];
+            let mut spans = row_gutter(selected, false, theme).to_vec();
+            spans.push(Span::styled(
+                pad,
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ));
             if state.selected_subscription.is_none() {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled("· active", Style::default().fg(theme.accent)));
@@ -146,14 +121,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 _ => theme.muted,
             };
 
-            let mut spans = vec![
-                Span::raw(if selected { " ▍ " } else { "   " }),
+            let starred = state.config.is_favorite(&sub.star_id(OWN_ID));
+            let mut spans = row_gutter(selected, starred, theme).to_vec();
+            spans.extend([
                 Span::styled(pad_name, Style::default().fg(theme.fg)),
                 Span::raw("  "),
                 Span::styled(format!("({})", sub.state), Style::default().fg(state_color)),
                 Span::raw("  "),
                 Span::styled(sub.id.as_str(), Style::default().fg(theme.muted)),
-            ];
+            ]);
 
             if state.selected_subscription.as_ref() == Some(&sub.id) {
                 spans.push(Span::raw("  "));
@@ -167,11 +143,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             });
         }
 
-        // A query that matches nothing still shows the "All" row above; add a
+        // Narrowing that matches nothing still shows the "All" row above; add a
         // muted hint so the empty space reads as "no matches", not "no subs".
-        if filtered.is_empty() && !state.subscription_filter.value().is_empty() {
+        if filtered.is_empty() && nav.is_narrowed() {
             lines.push(Line::from(Span::styled(
-                "   no subscriptions match the current filter.",
+                format!("{LIST_GUTTER}{}", nav.empty_note("subscriptions")),
                 Style::default().fg(theme.muted),
             )));
         }
@@ -185,89 +161,33 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
 /// View-local input handler. Returns `true` if the action was consumed.
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    // +1 for the synthetic "All subscriptions" row at cursor 0. Nav/open operate
-    // over the *filtered* list so `/`-search narrows what j/k and Enter see.
-    let total = state.filtered_subscription_list().len() + 1;
-
-    // Esc clears the search filter — whether the box is still focused or the
-    // filter was applied then defocused (via Enter/Down) — and returns to the
-    // full list. Only an already-clear list lets Esc fall through to navigation
-    // (the root quit-confirm modal). Mirrors the resource list.
-    if matches!(action, Action::Back)
-        && (state.subscription_filter_active || !state.subscription_filter.value().is_empty())
+    // Row 0 is the synthetic "All subscriptions"; the subscriptions follow.
+    let filtered = state.filtered_subscription_list();
+    let on = state.subscriptions_nav.cursor.checked_sub(1);
+    let at = ListAt {
+        len: filtered.len() + 1,
+        star_id: on
+            .and_then(|i| filtered.get(i))
+            .map(|s| s.star_id(OWN_ID).into_owned()),
+    };
+    if let Some(consumed) = state
+        .subscriptions_nav
+        .handle(action, at, &mut state.config)
     {
-        state.subscription_filter_active = false;
-        state.subscription_filter.reset();
-        state.subscription_cursor = 0;
-        return true;
-    }
-
-    // While the search box is focused, swallow most actions and let Lane 3
-    // forward raw keys into `subscription_filter`. Mirrors the resource list.
-    if state.subscription_filter_active {
-        match action {
-            Action::OpenSelected => {
-                // First Enter defocuses; a second Enter (below) pins the row.
-                state.subscription_filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                // Down hands focus to the filtered list, then navigates.
-                state.subscription_filter_active = false;
-                // fall through to navigation handling below
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {
-                // fall through to navigation handling below
-            }
-            _ => return false,
-        }
+        return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            state.subscription_cursor = (state.subscription_cursor + 1).min(total - 1);
-            true
-        }
-        Action::MoveUp => {
-            state.subscription_cursor = state.subscription_cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            state.subscription_cursor = (state.subscription_cursor + 10).min(total - 1);
-            true
-        }
-        Action::HalfPageUp => {
-            state.subscription_cursor = state.subscription_cursor.saturating_sub(10);
-            true
-        }
-        Action::GotoTop => {
-            state.subscription_cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            state.subscription_cursor = total - 1;
-            true
-        }
-        Action::StartSearch => {
-            state.subscription_filter.reset();
-            state.subscription_cursor = 0;
-            state.subscription_filter_active = true;
-            true
-        }
         Action::OpenSelected => {
             // Cursor 0 = "All subscriptions" → clear the filter; any other row
             // pins that subscription (indexing the *filtered* list). Persist the
             // choice so the next launch honors it (`None` for All).
-            let new_selection = if state.subscription_cursor == 0 {
+            let new_selection = if state.subscriptions_nav.cursor == 0 {
                 None
             } else {
                 state
                     .filtered_subscription_list()
-                    .get(state.subscription_cursor - 1)
+                    .get(state.subscriptions_nav.cursor - 1)
                     .map(|s| s.id.clone())
             };
             state.selected_subscription = new_selection.clone();
@@ -289,7 +209,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // so re-scoping feels like "re-scope what I'm looking at" rather
             // than "throw me back to apis". Defaults to `Category::Apis`.
             state.view = state.last_category.root_view();
-            state.list_cursor = 0;
+            state.resources_nav.cursor = 0;
             true
         }
         _ => false,
@@ -342,22 +262,22 @@ mod tests {
         // Rows: [All, alpha, beta] → cursor clamps to 2.
         let mut state = fixture();
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.subscription_cursor, 1);
+        assert_eq!(state.subscriptions_nav.cursor, 1);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.subscription_cursor, 2);
+        assert_eq!(state.subscriptions_nav.cursor, 2);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.subscription_cursor, 2, "clamped to last");
+        assert_eq!(state.subscriptions_nav.cursor, 2, "clamped to last");
         assert!(handle(Action::MoveUp, &mut state));
-        assert_eq!(state.subscription_cursor, 1);
+        assert_eq!(state.subscriptions_nav.cursor, 1);
         assert!(handle(Action::GotoBottom, &mut state));
-        assert_eq!(state.subscription_cursor, 2);
+        assert_eq!(state.subscriptions_nav.cursor, 2);
     }
 
     #[test]
     fn open_selected_pins_subscription() {
         // Cursor 2 = beta (row 0 is "All", row 1 is alpha).
         let mut state = fixture();
-        state.subscription_cursor = 2;
+        state.subscriptions_nav.cursor = 2;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::List);
         assert_eq!(
@@ -378,7 +298,7 @@ mod tests {
         // Pretend a sub was pinned, then pick the "All subscriptions" row.
         state.selected_subscription = Some("22222222-2222-2222-2222-222222222222".into());
         state.config.last_subscription_id = Some("22222222-2222-2222-2222-222222222222".into());
-        state.subscription_cursor = 0;
+        state.subscriptions_nav.cursor = 0;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::List);
         assert!(
@@ -399,7 +319,7 @@ mod tests {
         // dumping them into the apis list.
         let mut state = fixture();
         state.last_category = Category::Registries;
-        state.subscription_cursor = 1;
+        state.subscriptions_nav.cursor = 1;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(state.view, View::Registries);
 
@@ -446,7 +366,7 @@ mod tests {
             allow_blob_public_access: None,
             created_at: None,
         }]);
-        state.subscription_cursor = 1;
+        state.subscriptions_nav.cursor = 1;
         assert!(handle(Action::OpenSelected, &mut state));
         assert!(
             state.registry.registries.is_none(),
@@ -467,14 +387,14 @@ mod tests {
     /// Set the picker's filter text (the event loop feeds it raw keys outside
     /// the action handler; tests just seed the value directly).
     fn type_filter(state: &mut AppState, text: &str) {
-        state.subscription_filter = tui_input::Input::default().with_value(text.to_string());
+        state.subscriptions_nav.filter = tui_input::Input::default().with_value(text.to_string());
     }
 
     #[test]
     fn slash_activates_search_box() {
         let mut state = fixture();
         assert!(handle(Action::StartSearch, &mut state));
-        assert!(state.subscription_filter_active);
+        assert!(state.subscriptions_nav.filter_active);
     }
 
     #[test]
@@ -484,7 +404,7 @@ mod tests {
         assert_eq!(state.filtered_subscription_list().len(), 1);
         // Rows are [All, beta]; cursor 1 = beta even though beta was index 2
         // in the unfiltered list.
-        state.subscription_cursor = 1;
+        state.subscriptions_nav.cursor = 1;
         assert!(handle(Action::OpenSelected, &mut state));
         assert_eq!(
             state.selected_subscription.as_deref(),
@@ -507,19 +427,22 @@ mod tests {
         type_filter(&mut state, "alpha"); // 1 match → rows [All, alpha]
                                           // Down from All lands on alpha and clamps there (no phantom beta row).
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.subscription_cursor, 1);
+        assert_eq!(state.subscriptions_nav.cursor, 1);
         assert!(handle(Action::MoveDown, &mut state));
-        assert_eq!(state.subscription_cursor, 1, "clamped to filtered last");
+        assert_eq!(
+            state.subscriptions_nav.cursor, 1,
+            "clamped to filtered last"
+        );
     }
 
     #[test]
     fn esc_defocuses_search_box_without_leaving_picker() {
         let mut state = fixture();
         handle(Action::StartSearch, &mut state);
-        assert!(state.subscription_filter_active);
+        assert!(state.subscriptions_nav.filter_active);
         // Back is consumed (returns true) so it doesn't bubble to a view pop.
         assert!(handle(Action::Back, &mut state));
-        assert!(!state.subscription_filter_active);
+        assert!(!state.subscriptions_nav.filter_active);
     }
 
     #[test]
@@ -528,7 +451,7 @@ mod tests {
         let backend = TestBackend::new(80, 12);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
-        state.subscription_filter_active = true;
+        state.subscriptions_nav.filter_active = true;
         type_filter(&mut state, "bet");
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());

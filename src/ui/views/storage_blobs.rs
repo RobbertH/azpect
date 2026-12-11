@@ -36,12 +36,12 @@ use ratatui::Frame;
 
 use crate::azure::storage::human_bytes;
 use crate::ui::events::Action;
+use crate::ui::rows::LIST_GUTTER_W;
 use crate::ui::state::{AppState, BlobRow, BlobSortColumn, StorageCache, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter open  h up  / filter  Tab sort  i invert  Esc back  r refresh  y yank  ? help";
-const HALF_PAGE: usize = 10;
+    "j/k move  Enter open  h up  f fav  F favs-only  / filter  Tab sort  i invert  Esc back  r refresh  y yank  ? help";
 /// Ask for the next page once the cursor is this close to the end of the
 /// loaded rows, so a steady `j` never stalls on the page boundary.
 const PREFETCH_ROWS: usize = 20;
@@ -58,8 +58,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // indicator lives in the block title.
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.storage.blobs_nav.filter.value();
-    let filter_active = state.storage.blobs_nav.filter_active;
+    let nav = &state.storage.blobs_nav;
     let selected = (
         state.storage.selected_account.as_ref(),
         state.storage.selected_container.as_deref(),
@@ -76,8 +75,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         )),
         _ => None,
     };
+    // What the rows' stars are saved under — see `Starrable`.
+    let parent = match selected {
+        (Some(acc), Some(cont)) => StorageCache::blobs_key(&acc.name, cont),
+        _ => String::new(),
+    };
     let rows = match selected {
-        (Some(acc), Some(cont)) => state.storage.visible_blob_rows(&acc.name, cont),
+        (Some(acc), Some(cont)) => state
+            .storage
+            .visible_blob_rows(&acc.name, cont, &state.config),
         _ => Vec::new(),
     };
     let loading_more = key
@@ -91,10 +97,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if let Some(p) = listing {
         let total = p.prefixes.len() + p.blobs.len();
         let more = if p.next_marker.is_some() { "+" } else { "" };
-        if filter_value.is_empty() {
-            count_label.push_str(&format!("· {total}{more} "));
-        } else {
+        if nav.is_narrowed() {
             count_label.push_str(&format!("· {} of {total}{more} ", rows.len()));
+        } else {
+            count_label.push_str(&format!("· {total}{more} "));
         }
         if loading_more {
             count_label.push_str("· loading more … ");
@@ -109,12 +115,12 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let more_error = key
         .as_ref()
         .and_then(|k| state.storage.blobs_more_error.get(k));
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Optional filter input row at the top of the inner area, mirroring the
     // pattern used by the storage-accounts / storage-containers views.
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(key) = key else {
         super::muted_line(frame, body_area, "no container selected.", theme);
@@ -196,15 +202,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(frame, body_area, msg, theme);
         }
         Some(p) if rows.is_empty() => {
-            // Loaded rows are non-empty but the active filter matched
-            // nothing. Say so, and point at the next page when there is one.
-            let msg = if loading_more {
-                "no loaded blobs match the current filter — loading more …"
-            } else if p.next_marker.is_some() {
-                "no loaded blobs match the current filter — j loads more."
+            // Loaded rows are non-empty but none is shown. Say so, and point
+            // at the next page when there is one.
+            let mut msg = if p.next_marker.is_some() {
+                nav.empty_note("loaded blobs")
             } else {
-                "no blobs match the current filter."
+                nav.empty_note("blobs")
             };
+            if loading_more {
+                msg.push_str(" loading more …");
+            } else if p.next_marker.is_some() {
+                msg.push_str(" j loads more.");
+            }
             super::muted_line(frame, body_area, msg, theme);
         }
         Some(_) => {
@@ -237,10 +246,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             .style(theme.table_header());
 
             // Width the table will give NAME: same constraints, minus the
-            // selection symbol. ratatui clips an over-long cell silently, which
+            // cursor / star gutter. ratatui clips an over-long cell silently, which
             // makes a cut name look like the whole name.
             let name_w = Layout::horizontal(widths).spacing(2).split(Rect {
-                width: body_area.width.saturating_sub(2),
+                width: body_area.width.saturating_sub(LIST_GUTTER_W),
                 ..body_area
             })[0]
                 .width as usize;
@@ -273,7 +282,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.storage.blobs_nav.cursor.min(rows.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
             crate::ui::rows::render_list(
@@ -282,11 +290,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: rows.len(),
-                    view_top: &state.storage.blobs_nav.view_top,
-                },
+                nav.rows(&rows, &parent, &state.config),
                 state,
                 theme,
             );
@@ -339,68 +343,41 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         _ => return false,
     };
 
-    // Navigation operates on the visible rows so the cursor never points
-    // past the end of what's rendered. Mirrors `storage_accounts::handle`.
-    let len = state.storage.visible_blob_rows(&acc_name, &container).len();
+    let rows = state
+        .storage
+        .visible_blob_rows(&acc_name, &container, &state.config);
+    let len = rows.len();
+    let at = state
+        .storage
+        .blobs_nav
+        .at(&rows, &StorageCache::blobs_key(&acc_name, &container));
     let has_more = state
         .storage
         .current_blob_listing(&acc_name, &container)
         .is_some_and(|p| p.next_marker.is_some());
 
-    if let Some(consumed) = state.storage.blobs_nav.filter_keys(action) {
+    if let Some(consumed) = state
+        .storage
+        .blobs_nav
+        .handle(action, at, &mut state.config)
+    {
+        // Downward moves near the end of a listing the server has more of ask
+        // `after_action` for the next page. With every loaded row hidden
+        // (`len == 0`) any downward move asks, so the user can keep pressing
+        // `j` to pull more candidates in.
+        let downward = matches!(
+            action,
+            Action::MoveDown | Action::HalfPageDown | Action::GotoBottom
+        );
+        let near_end =
+            state.storage.blobs_nav.cursor.saturating_add(PREFETCH_ROWS) >= len.saturating_sub(1);
+        if consumed && downward && has_more && near_end {
+            state.storage.blobs_fetch_more = true;
+        }
         return consumed;
     }
 
-    // Downward moves near the end of a listing the server has more of ask
-    // `after_action` for the next page. With a filter hiding every loaded
-    // row (`len == 0`) any downward move asks, so the user can keep pressing
-    // `j` to pull more candidates in.
-    let request_more_if_near_end = |state: &mut AppState, target: usize| {
-        if has_more && (len == 0 || target.saturating_add(PREFETCH_ROWS) >= len.saturating_sub(1)) {
-            state.storage.blobs_fetch_more = true;
-        }
-    };
-
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.storage.blobs_nav.cursor = (state.storage.blobs_nav.cursor + 1).min(len - 1);
-            }
-            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
-            true
-        }
-        Action::MoveUp => {
-            state.storage.blobs_nav.cursor = state.storage.blobs_nav.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.storage.blobs_nav.cursor =
-                    (state.storage.blobs_nav.cursor + HALF_PAGE).min(len - 1);
-            }
-            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
-            true
-        }
-        Action::HalfPageUp => {
-            state.storage.blobs_nav.cursor =
-                state.storage.blobs_nav.cursor.saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.storage.blobs_nav.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.storage.blobs_nav.cursor = len - 1;
-            }
-            request_more_if_near_end(state, state.storage.blobs_nav.cursor);
-            true
-        }
-        Action::StartSearch => {
-            state.storage.blobs_nav.start_filter();
-            true
-        }
         Action::CycleSort => {
             state.storage.blobs_sort.cycle_next();
             state.storage.blobs_nav.cursor = 0;
@@ -456,7 +433,9 @@ enum Target {
 }
 
 fn row_under_cursor(state: &AppState, acc_name: &str, container: &str) -> Option<Target> {
-    let rows = state.storage.visible_blob_rows(acc_name, container);
+    let rows = state
+        .storage
+        .visible_blob_rows(acc_name, container, &state.config);
     rows.get(state.storage.blobs_nav.cursor)
         .map(|row| match row {
             BlobRow::Folder(p) => Target::Folder(p.to_string()),
@@ -464,15 +443,12 @@ fn row_under_cursor(state: &AppState, acc_name: &str, container: &str) -> Option
         })
 }
 
-/// Enter the folder `prefix` (a full, `/`-terminated prefix). The filter is
-/// dropped — it was scoped to the folder being left — and the cursor starts
-/// at the top. `after_action` kicks the fetch if the folder isn't cached.
+/// Enter the folder `prefix` (a full, `/`-terminated prefix). What narrowed
+/// the list is dropped — it was scoped to the folder being left — and the
+/// cursor starts at the top. `after_action` kicks the fetch if the folder isn't cached.
 fn descend(state: &mut AppState, prefix: String) {
     state.storage.blobs_prefix = prefix;
-    state.storage.blobs_nav.cursor = 0;
-    state.storage.blobs_nav.view_top.set(0);
-    state.storage.blobs_nav.filter_active = false;
-    state.storage.blobs_nav.filter.reset();
+    state.storage.blobs_nav.reset();
 }
 
 /// Climb to the parent folder, landing the cursor on the folder just left
@@ -483,12 +459,10 @@ fn go_up(state: &mut AppState, acc_name: &str, container: &str) -> bool {
         return false;
     };
     let left = std::mem::replace(&mut state.storage.blobs_prefix, parent);
-    state.storage.blobs_nav.filter_active = false;
-    state.storage.blobs_nav.filter.reset();
-    state.storage.blobs_nav.view_top.set(0);
+    state.storage.blobs_nav.reset();
     state.storage.blobs_nav.cursor = state
         .storage
-        .visible_blob_rows(acc_name, container)
+        .visible_blob_rows(acc_name, container, &state.config)
         .iter()
         .position(|row| row.full_name() == left)
         .unwrap_or(0);
@@ -517,7 +491,9 @@ pub fn yank_text(state: &AppState) -> Option<String> {
         .as_ref()
         .map(|a| a.name.clone())?;
     let container = state.storage.selected_container.clone()?;
-    let rows = state.storage.visible_blob_rows(&acc_name, &container);
+    let rows = state
+        .storage
+        .visible_blob_rows(&acc_name, &container, &state.config);
     let line = rows
         .get(state.storage.blobs_nav.cursor)
         .map(|row| format!("{}/{}/{}", acc_name, container, row.full_name()));
@@ -587,7 +563,7 @@ mod tests {
     fn visible_names(state: &AppState) -> Vec<String> {
         state
             .storage
-            .visible_blob_rows("acct1", "logs")
+            .visible_blob_rows("acct1", "logs", &state.config)
             .iter()
             .map(|r| r.display_name(&state.storage.blobs_prefix).to_string())
             .collect()

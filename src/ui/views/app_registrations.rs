@@ -14,11 +14,12 @@ use super::{name_col_width, truncate_ellipsis};
 use crate::azure::app_registrations::AppRegistration;
 use crate::azure::sql_audit::humanize_ago;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter/l sign-in log  / filter  Esc back  r refresh  y yank app id  o portal  ? help";
+    "j/k move  Enter/l sign-in log  f fav  F favs-only  / filter  Esc back  r refresh  y yank app id  o portal  ? help";
 
 /// Days after which a last sign-in stops counting as "recent" and starts
 /// looking stale in the list (degraded → critical past a year).
@@ -28,16 +29,15 @@ const DEAD_DAYS: i64 = 365;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.app_reg.apps_nav.filter.value();
-    let filter_active = state.app_reg.apps_nav.filter_active;
+    let nav = &state.app_reg.apps_nav;
     let total = state.app_reg.apps.as_ref().map(|v| v.len());
-    let filtered = state.app_reg.filtered_apps();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.app_reg.filtered_apps(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" app registrations ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     if state.app_reg.activity_note.is_some() {
         // Blank LAST SIGN-IN must not read as "unused" — flag why it's blank.
         title_spans.push(Span::styled(
@@ -47,7 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     }
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.app_reg.apps_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -76,12 +76,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no app registrations match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("app registrations"), theme);
         }
         Some(_) => {
             // NAME gets whatever width is left after the fixed columns; keep
@@ -116,7 +111,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.app_reg.apps_nav.cursor.min(filtered.len() - 1);
             let activity_unavailable = state.app_reg.activity_note.is_some();
             let body_rows: Vec<Row> = filtered
                 .iter()
@@ -129,11 +123,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.app_reg.apps_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -224,7 +214,7 @@ fn build_row<'a>(
 fn open_sign_ins(state: &mut AppState) {
     let app = state
         .app_reg
-        .filtered_apps()
+        .filtered_apps(&state.config)
         .get(state.app_reg.apps_nav.cursor)
         .copied()
         .cloned();
@@ -236,18 +226,13 @@ fn open_sign_ins(state: &mut AppState) {
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.app_reg.filtered_apps().len();
-
-    if let Some(consumed) = state.app_reg.apps_nav.filter_keys(action) {
+    let filtered = state.app_reg.filtered_apps(&state.config);
+    let at = state.app_reg.apps_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state.app_reg.apps_nav.handle(action, at, &mut state.config) {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.app_reg.apps_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.app_reg.apps_nav.start_filter();
-            true
-        }
         Action::OpenSelected | Action::OpenLogs => {
             open_sign_ins(state);
             true
@@ -364,9 +349,9 @@ mod tests {
             app("Contoso Web Portal", "cc33-dd44", Some(1)),
         ]);
         state.app_reg.apps_nav.filter = tui_input::Input::default().with_value("orders".into());
-        assert_eq!(state.app_reg.filtered_apps().len(), 1);
+        assert_eq!(state.app_reg.filtered_apps(&state.config).len(), 1);
         state.app_reg.apps_nav.filter = tui_input::Input::default().with_value("CC33".into());
-        let hits = state.app_reg.filtered_apps();
+        let hits = state.app_reg.filtered_apps(&state.config);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display_name, "Contoso Web Portal");
     }

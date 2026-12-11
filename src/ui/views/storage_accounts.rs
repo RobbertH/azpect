@@ -10,11 +10,13 @@ use ratatui::Frame;
 
 use crate::azure::storage::StorageAccount;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
+use crate::ui::rows::LIST_GUTTER_W;
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter overview  l access log  / filter  Esc back  r refresh  y yank id  ? help";
+    "j/k move  Enter overview  l access log  f fav  F favs-only  / filter  Esc back  r refresh  y yank id  ? help";
 
 /// Above this width, the SUB ID column has enough room to spell out the full
 /// GUID (36 chars) without crowding NAME / RESOURCE GROUP. Picked to leave
@@ -49,20 +51,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // Block title shows total count plus a `· N of M ` ratio whenever the
     // filter is narrowing the set, and a `/{filter}` chip when there's a
     // value. Mirrors the resource list view's title layout.
-    let filter_value = state.storage.accounts_nav.filter.value();
-    let filter_active = state.storage.accounts_nav.filter_active;
+    let nav = &state.storage.accounts_nav;
     let total = state.storage.accounts.as_ref().map(|v| v.len());
-    let filtered = state.storage.filtered_accounts();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.storage.filtered_accounts(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" storage accounts ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Carve off a 1-row strip for the filter input when active.
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.storage.accounts_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -89,12 +90,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Some(_) if filtered.is_empty() => {
             // Underlying list is non-empty but the active filter matched nothing.
             // Surface a message in the same style as the list view's filter miss.
-            super::muted_line(
-                frame,
-                body_area,
-                "no storage accounts match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("storage accounts"), theme);
         }
         Some(_) => {
             let wide = body_area.width >= WIDE_SUB_THRESHOLD;
@@ -113,13 +109,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             // at least one account is the exception, turning a usually-noisy
             // column into an "outlier worth fixing" indicator.
             let show_https = filtered.iter().any(|a| a.https_only == Some(false));
-            let visible = pick_columns(body_area.width, name_w, sub_w, show_sub_cols, show_https);
+            let width = body_area.width.saturating_sub(LIST_GUTTER_W);
+            let visible = pick_columns(width, name_w, sub_w, show_sub_cols, show_https);
 
             let widths: Vec<Constraint> = visible.iter().map(|c| c.constraint()).collect();
             let header_row = Row::new(visible.iter().map(|c| c.header()).collect::<Vec<_>>())
                 .style(theme.table_header());
 
-            let cursor = state.storage.accounts_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|account| account_row(account, state, &visible, wide, theme))
@@ -133,11 +129,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.storage.accounts_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -333,31 +325,30 @@ fn account_row<'a>(
 pub fn handle(action: Action, state: &mut AppState) -> bool {
     // Navigation operates on the filtered slice so the cursor never points
     // past the end of what's rendered. `len` mirrors the visible list.
-    let len = state.storage.filtered_accounts().len();
 
-    if let Some(consumed) = state.storage.accounts_nav.filter_keys(action) {
+    let filtered = state.storage.filtered_accounts(&state.config);
+    let at = state.storage.accounts_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .storage
+        .accounts_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.accounts_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.storage.accounts_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             // Resolve via the filtered slice so the cursor's row matches what
             // the user actually sees on screen.
             let account = state
                 .storage
-                .filtered_accounts()
+                .filtered_accounts(&state.config)
                 .get(state.storage.accounts_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(account) = account {
                 state.storage.selected_account = Some(account);
-                state.storage.containers_nav.cursor = 0;
-                state.storage.containers_nav.filter = tui_input::Input::default();
+                state.storage.containers_nav.reset();
                 // Drill into the per-account overview panel first; Enter from
                 // there opens the containers list. See `View::StorageAccountOverview`.
                 state.view = View::StorageAccountOverview;
@@ -368,7 +359,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // `l` on an account: its blob access (audit) log, account-wide.
             let account = state
                 .storage
-                .filtered_accounts()
+                .filtered_accounts(&state.config)
                 .get(state.storage.accounts_nav.cursor)
                 .copied()
                 .cloned();
@@ -531,7 +522,7 @@ mod tests {
     #[test]
     fn renders_account_rows() {
         let theme = Theme::catppuccin_mocha();
-        let backend = TestBackend::new(180, 10);
+        let backend = TestBackend::new(184, 10);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.storage.accounts = Some(vec![account("acct1")]);
@@ -695,12 +686,12 @@ mod tests {
 
     #[test]
     fn narrow_terminal_shows_short_subscription_id() {
-        // Mid-width (140 cols, below WIDE_SUB_THRESHOLD): SUB ID column is
+        // Mid-width (144 cols, below WIDE_SUB_THRESHOLD): SUB ID column is
         // present but renders the `{first8}…` short form, not the full GUID.
         // Multi-sub mode (selected_subscription = None) is required for the
         // SUB columns to be added at all.
         let theme = Theme::catppuccin_mocha();
-        let backend = TestBackend::new(140, 10);
+        let backend = TestBackend::new(144, 10);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.selected_subscription = None;
@@ -757,7 +748,7 @@ mod tests {
         // "no echo" assertion can't be fooled by the SUB ID column showing
         // the same guid in its own cell.
         let theme = Theme::catppuccin_mocha();
-        let backend = TestBackend::new(128, 10);
+        let backend = TestBackend::new(132, 10);
         let mut term = Terminal::new(backend).unwrap();
         let mut state = fixture();
         state.selected_subscription = None;
@@ -933,7 +924,7 @@ mod tests {
             tui_input::Input::default().with_value("AL".to_string());
         let names: Vec<&str> = state
             .storage
-            .filtered_accounts()
+            .filtered_accounts(&state.config)
             .iter()
             .map(|a| a.name.as_str())
             .collect();

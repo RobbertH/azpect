@@ -11,29 +11,28 @@ use ratatui::Frame;
 use super::{name_col_width, truncate_ellipsis};
 use crate::azure::service_bus::ServiceBusNamespace;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter entities  / filter  Esc back  r refresh  y yank id  o portal  ? help";
-const HALF_PAGE: usize = 10;
+    "j/k move  Enter entities  f fav  F favs-only  / filter  Esc back  r refresh  y yank id  o portal  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.service_bus.namespaces_nav.filter.value();
-    let filter_active = state.service_bus.namespaces_nav.filter_active;
+    let nav = &state.service_bus.namespaces_nav;
     let total = state.service_bus.namespaces.as_ref().map(|v| v.len());
-    let filtered = state.service_bus.filtered_namespaces();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.service_bus.filtered_namespaces(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" service bus ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.service_bus.namespaces_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -62,12 +61,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no namespaces match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("namespaces"), theme);
         }
         Some(_) => {
             let show_sub_cols = state.selected_subscription.is_none();
@@ -103,11 +97,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state
-                .service_bus
-                .namespaces_nav
-                .cursor
-                .min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|ns| build_row(ns, state, show_sub_cols, name_w, theme))
@@ -121,11 +110,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.service_bus.namespaces_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -178,58 +163,21 @@ fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.service_bus.filtered_namespaces().len();
-
-    if let Some(consumed) = state.service_bus.namespaces_nav.filter_keys(action) {
+    let filtered = state.service_bus.filtered_namespaces(&state.config);
+    let at = state.service_bus.namespaces_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .service_bus
+        .namespaces_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        Action::MoveDown => {
-            if len > 0 {
-                state.service_bus.namespaces_nav.cursor =
-                    (state.service_bus.namespaces_nav.cursor + 1).min(len - 1);
-            }
-            true
-        }
-        Action::MoveUp => {
-            state.service_bus.namespaces_nav.cursor =
-                state.service_bus.namespaces_nav.cursor.saturating_sub(1);
-            true
-        }
-        Action::HalfPageDown => {
-            if len > 0 {
-                state.service_bus.namespaces_nav.cursor =
-                    (state.service_bus.namespaces_nav.cursor + HALF_PAGE).min(len - 1);
-            }
-            true
-        }
-        Action::HalfPageUp => {
-            state.service_bus.namespaces_nav.cursor = state
-                .service_bus
-                .namespaces_nav
-                .cursor
-                .saturating_sub(HALF_PAGE);
-            true
-        }
-        Action::GotoTop => {
-            state.service_bus.namespaces_nav.cursor = 0;
-            true
-        }
-        Action::GotoBottom => {
-            if len > 0 {
-                state.service_bus.namespaces_nav.cursor = len - 1;
-            }
-            true
-        }
-        Action::StartSearch => {
-            state.service_bus.namespaces_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             let ns = state
                 .service_bus
-                .filtered_namespaces()
+                .filtered_namespaces(&state.config)
                 .get(state.service_bus.namespaces_nav.cursor)
                 .copied()
                 .cloned();
@@ -238,8 +186,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 // Fresh entry into the entities view: default to queues, reset
                 // the shared cursor / filter.
                 state.service_bus.entity_kind = crate::azure::service_bus::EntityKind::Queue;
-                state.service_bus.entities_nav.cursor = 0;
-                state.service_bus.entities_nav.filter = tui_input::Input::default();
+                state.service_bus.entities_nav.reset();
                 state.service_bus.selected_topic = None;
                 state.view = View::ServiceBusEntities;
             }

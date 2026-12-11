@@ -19,6 +19,7 @@ use super::{name_col_width, truncate_ellipsis};
 use crate::azure::key_vault_logs::AccessWindow;
 use crate::azure::registries::Registry;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
@@ -28,23 +29,22 @@ use crate::ui::theme::Theme;
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.registries_nav.filter.value();
-    let filter_active = state.registry.registries_nav.filter_active;
+    let nav = &state.registry.registries_nav;
     let total = state.registry.registries.as_ref().map(|v| v.len());
-    let filtered = state.registry.filtered_registries();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.registry.filtered_registries(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" container registries ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     title_spans.push(Span::styled(
         format!("· pulls {} ", state.registry.pulls_window().label()),
         Style::default().fg(theme.muted),
     ));
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     // PULLS-column window entry row, shown only while `t` has focus. Same
     // shape as the access-log view's custom window input.
@@ -98,7 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(
                 frame,
                 body_area,
-                "no container registries match the current filter.",
+                nav.empty_note("container registries"),
                 theme,
             );
         }
@@ -169,7 +169,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.registry.registries_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|registry| build_row(registry, state, show_sub_cols, show_anon, name_w, theme))
@@ -183,11 +182,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.registry.registries_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -290,7 +285,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         " pulls window",
     ));
     spans.push(Span::styled(
-        "  / filter  Esc back  r refresh  y yank id  ? help",
+        "  f fav  F favs-only  / filter  Esc back  r refresh  y yank id  ? help",
         super::hint_style(theme, false),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -304,8 +299,6 @@ fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.registry.filtered_registries().len();
-
     // PULLS-window input focus: raw keys flow into the input via app.rs;
     // only Enter (apply) and Esc (cancel) land here as actions.
     if state.registry.pulls_window_input_active {
@@ -334,16 +327,17 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         }
     }
 
-    if let Some(consumed) = state.registry.registries_nav.filter_keys(action) {
+    let filtered = state.registry.filtered_registries(&state.config);
+    let at = state.registry.registries_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .registry
+        .registries_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.registries_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.registry.registries_nav.start_filter();
-            true
-        }
         // PULLS-column window: `0`/`1`/`7` direct, `t` free-form. The
         // `after_action` hook respawns the totals for the new window.
         Action::SetWindowHour => {
@@ -366,14 +360,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
         Action::OpenSelected => {
             let registry = state
                 .registry
-                .filtered_registries()
+                .filtered_registries(&state.config)
                 .get(state.registry.registries_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(registry) = registry {
                 state.registry.selected_registry = Some(registry);
-                state.registry.repositories_nav.cursor = 0;
-                state.registry.repositories_nav.filter = tui_input::Input::default();
+                state.registry.repositories_nav.reset();
                 state.view = View::RegistryRepositories;
             }
             true
@@ -382,7 +375,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // `l` on a registry: its access (audit) log, registry-wide.
             let registry = state
                 .registry
-                .filtered_registries()
+                .filtered_registries(&state.config)
                 .get(state.registry.registries_nav.cursor)
                 .copied()
                 .cloned();
@@ -586,7 +579,7 @@ mod tests {
         state.registry.registries_nav.filter = tui_input::Input::default().with_value("ACR".into());
         let names: Vec<&str> = state
             .registry
-            .filtered_registries()
+            .filtered_registries(&state.config)
             .iter()
             .map(|r| r.name.as_str())
             .collect();

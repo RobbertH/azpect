@@ -657,7 +657,7 @@ pub enum Action {
 /// `view` is provided so view-specific keymaps can diverge later (currently
 /// only used to decide that the help overlay treats every key as Back).
 ///
-/// `search_active` reflects whether `state.list_filter_active` is set. When
+/// `search_active` reflects whether `state.resources_nav.filter_active` is set. When
 /// the search input has focus, all *printable* keys belong to the input field
 /// and we surface them as [`Action::Noop`]; only `Esc` (close) and `Enter`
 /// (apply) reach the global handler.

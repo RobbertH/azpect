@@ -11,13 +11,13 @@ use crate::ui::events::Action;
 use crate::ui::state::{AppState, RegistryCache};
 use crate::ui::theme::Theme;
 
-const FOOTER_HINT: &str = "j/k move  / filter  Esc back  r refresh  y yank ref  ? help";
+const FOOTER_HINT: &str =
+    "j/k move  f fav  F favs-only  / filter  Esc back  r refresh  y yank ref  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.tags_nav.filter.value();
-    let filter_active = state.registry.tags_nav.filter_active;
+    let nav = &state.registry.tags_nav;
     let registry = state.registry.selected_registry.as_ref();
     let repository = state.registry.selected_repository.as_deref();
     let key = registry
@@ -28,10 +28,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .and_then(|k| state.registry.tags.get(k))
         .map(|v| v.len());
     let filtered = match (registry, repository) {
-        (Some(r), Some(repo)) => state.registry.filtered_tags(&r.id, repo),
+        (Some(r), Some(repo)) => state.registry.filtered_tags(&r.id, repo, &state.config),
         _ => Vec::new(),
     };
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let title_repo = repository.unwrap_or("?");
     let mut title_spans: Vec<Span> = vec![
         Span::styled(
@@ -40,10 +40,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(key) = key else {
         super::muted_line(frame, body_area, "no repository selected.", theme);
@@ -75,7 +75,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(frame, body_area, "no tags match the current filter.", theme);
+            super::muted_line(frame, body_area, nav.empty_note("tags"), theme);
         }
         Some(_) => {
             let widths = [Constraint::Min(8)];
@@ -90,7 +90,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.registry.tags_nav.cursor.min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
             crate::ui::rows::render_list(
@@ -99,11 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.registry.tags_nav.view_top,
-                },
+                nav.rows(&filtered, &key, &state.config),
                 state,
                 theme,
             );
@@ -121,7 +116,7 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     let repository = state.registry.selected_repository.as_deref()?;
     let tag = state
         .registry
-        .filtered_tags(&registry.id, repository)
+        .filtered_tags(&registry.id, repository, &state.config)
         .get(state.registry.tags_nav.cursor)
         .map(|t| t.name.clone())?;
     Some(format!(
@@ -143,21 +138,23 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     ) else {
         return false;
     };
-    let len = state
-        .registry
-        .filtered_tags(&registry_id, &repository)
-        .len();
 
-    if let Some(consumed) = state.registry.tags_nav.filter_keys(action) {
+    let filtered = state
+        .registry
+        .filtered_tags(&registry_id, &repository, &state.config);
+    let at = state.registry.tags_nav.at(
+        &filtered,
+        &RegistryCache::tags_key(&registry_id, &repository),
+    );
+    if let Some(consumed) = state
+        .registry
+        .tags_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.tags_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.registry.tags_nav.start_filter();
-            true
-        }
         // `Enter` is a leaf no-op for now: there's no detail view past tags.
         // We swallow it to prevent the global handler from doing something
         // surprising (e.g. closing a modal we don't own).

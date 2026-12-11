@@ -28,6 +28,8 @@ const NAVIGATION: Section = (
             "/",
             "filter (name lists) or search (logs, tables, text views)",
         ),
+        ("f", "star / unstar the row (name lists)"),
+        ("F", "show starred rows only (name lists)"),
         (":N", "go to line N"),
         (
             ":set nu / nonu / nu!",
@@ -44,8 +46,6 @@ const API_RESOURCES: Section = (
     &[
         ("Enter", "open detail"),
         ("l", "open logs"),
-        ("f", "toggle favorite"),
-        ("F", "favorites only"),
         ("/", "search"),
         ("s", "switch subscription"),
     ],

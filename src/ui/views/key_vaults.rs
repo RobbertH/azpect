@@ -11,28 +11,28 @@ use ratatui::Frame;
 use super::{name_col_width, truncate_ellipsis};
 use crate::azure::key_vault::KeyVault;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter items  l access log  / filter  Esc back  r refresh  y yank id  ? help";
+    "j/k move  Enter items  l access log  f fav  F favs-only  / filter  Esc back  r refresh  y yank id  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.key_vault.vaults_nav.filter.value();
-    let filter_active = state.key_vault.vaults_nav.filter_active;
+    let nav = &state.key_vault.vaults_nav;
     let total = state.key_vault.vaults.as_ref().map(|v| v.len());
-    let filtered = state.key_vault.filtered_vaults();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.key_vault.filtered_vaults(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" key vaults ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.key_vault.vaults_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -56,12 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no key vaults match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("key vaults"), theme);
         }
         Some(_) => {
             let show_sub_cols = state.selected_subscription.is_none();
@@ -105,7 +100,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.key_vault.vaults_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|vault| build_row(vault, state, show_sub_cols, name_w, theme))
@@ -119,11 +113,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.key_vault.vaults_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -181,22 +171,21 @@ fn build_row<'a>(
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.key_vault.filtered_vaults().len();
-
-    if let Some(consumed) = state.key_vault.vaults_nav.filter_keys(action) {
+    let filtered = state.key_vault.filtered_vaults(&state.config);
+    let at = state.key_vault.vaults_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .key_vault
+        .vaults_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.key_vault.vaults_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.key_vault.vaults_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             let vault = state
                 .key_vault
-                .filtered_vaults()
+                .filtered_vaults(&state.config)
                 .get(state.key_vault.vaults_nav.cursor)
                 .copied()
                 .cloned();
@@ -205,8 +194,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 // Fresh entry into the items view: default to secrets, reset
                 // the shared cursor / filter.
                 state.key_vault.items_kind = crate::azure::key_vault::ItemKind::Secret;
-                state.key_vault.items_nav.cursor = 0;
-                state.key_vault.items_nav.filter = tui_input::Input::default();
+                state.key_vault.items_nav.reset();
                 // Organic drill-in: Esc should walk the breadcrumb back to
                 // this vaults list, not to a stale env-vars origin recorded by
                 // an earlier Key Vault reference jump.
@@ -219,7 +207,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // `l` on a vault: its access (audit) log, vault-wide.
             let vault = state
                 .key_vault
-                .filtered_vaults()
+                .filtered_vaults(&state.config)
                 .get(state.key_vault.vaults_nav.cursor)
                 .copied()
                 .cloned();
@@ -341,7 +329,7 @@ mod tests {
         state.key_vault.vaults_nav.filter = tui_input::Input::default().with_value("KV".into());
         let names: Vec<&str> = state
             .key_vault
-            .filtered_vaults()
+            .filtered_vaults(&state.config)
             .iter()
             .map(|v| v.name.as_str())
             .collect();

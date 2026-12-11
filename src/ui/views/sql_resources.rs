@@ -12,20 +12,21 @@ use ratatui::Frame;
 use super::{col_width, truncate_ellipsis};
 use crate::azure::sql::{SqlKind, SqlResource};
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
+use crate::ui::rows::LIST_GUTTER_W;
 use crate::ui::state::{subscription_display_name, AppState, SqlCache, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter metrics  l audit log  u sessions ⚠  / filter  Esc back  r refresh  o portal  y yank id  ? help";
+    "j/k move  Enter metrics  l audit log  u sessions ⚠  f fav  F favs-only  / filter  Esc back  r refresh  o portal  y yank id  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.sql.filter.value();
-    let filter_active = state.sql.filter_active;
+    let nav = &state.sql.resources_nav;
     let total = state.sql.resources.as_ref().map(|v| v.len());
-    let filtered = state.sql.filtered_resources();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.sql.filtered_resources(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(
             " azure sql (pools + databases) ",
@@ -33,10 +34,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.sql.error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -70,12 +71,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no sql resources match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("sql resources"), theme);
         }
         Some(_) => {
             let show_sub_cols = state.selected_subscription.is_none();
@@ -119,7 +115,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.sql.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .zip(&display_names)
@@ -134,11 +129,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.sql.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -210,7 +201,7 @@ fn plan_columns(
         0
     };
 
-    // Chrome before any cell: the selection symbol "▍ " (2 cols). Each column
+    // Chrome before any cell: the cursor / star gutter. Each column
     // also costs 2 cols of spacing to its left neighbour. NAME is sized on the
     // *display* names, which carry the "└ " pool-member indent.
     let longest_name = display_names
@@ -218,7 +209,7 @@ fn plan_columns(
         .map(|n| n.chars().count() as u16)
         .max()
         .unwrap_or(0);
-    let name_budget = area_width.saturating_sub(2);
+    let name_budget = area_width.saturating_sub(LIST_GUTTER_W);
     let name_w = longest_name.max(4).min(name_budget.max(4));
 
     // Display-order slots: 0 KIND, 1 SERVER, 2 SKU, 3 CAP, 4 STATUS, 5 SUB NAME.
@@ -228,7 +219,7 @@ fn plan_columns(
     // columns until one no longer fits, then stop — so the kept set is always a
     // prefix of this ranking: a less important column never survives while a more
     // important one is dropped. SUB NAME (5) is therefore the first to go.
-    let mut used = 2 + name_w;
+    let mut used = LIST_GUTTER_W + name_w;
     for &slot in &[0usize, 4, 2, 3, 1, 5] {
         let w = widths[slot];
         if w == 0 {
@@ -317,42 +308,19 @@ fn build_row<'a>(
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.sql.filtered_resources().len();
-
-    if state.sql.filter_active {
-        match action {
-            Action::Back => {
-                state.sql.filter_active = false;
-                state.sql.filter.reset();
-                state.sql.cursor = 0;
-                return true;
-            }
-            Action::OpenSelected => {
-                state.sql.filter_active = false;
-                return true;
-            }
-            Action::MoveDown => {
-                state.sql.filter_active = false;
-            }
-            Action::MoveUp
-            | Action::HalfPageDown
-            | Action::HalfPageUp
-            | Action::GotoTop
-            | Action::GotoBottom => {}
-            _ => return false,
-        }
+    let filtered = state.sql.filtered_resources(&state.config);
+    let at = state.sql.resources_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .sql
+        .resources_nav
+        .handle(action, at, &mut state.config)
+    {
+        return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.sql.cursor, len) => true,
-        Action::StartSearch => {
-            state.sql.filter.reset();
-            state.sql.cursor = 0;
-            state.sql.filter_active = true;
-            true
-        }
         Action::OpenSelected => {
-            if let Some(resource) = state.sql.selected_in_list() {
+            if let Some(resource) = state.sql.selected_in_list(&state.config) {
                 state.sql.selected = Some(resource);
                 state.view = View::SqlDetail;
             }
@@ -362,7 +330,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // `l` on a pool / database: its audit log, as a principal roll-up.
             // A database scopes the queries to itself; a pool audits the whole
             // server (pools have no audit stream of their own).
-            if let Some(resource) = state.sql.selected_in_list() {
+            if let Some(resource) = state.sql.selected_in_list(&state.config) {
                 match crate::azure::sql_audit::AuditTarget::from_resource(&resource) {
                     Some(target) => {
                         state.sql.selected = Some(resource);
@@ -393,7 +361,7 @@ pub(crate) fn open_sessions_view(state: &mut AppState, return_view: View) {
         return;
     }
     let resource = match return_view {
-        View::SqlResources => state.sql.selected_in_list(),
+        View::SqlResources => state.sql.selected_in_list(&state.config),
         _ => state.sql.selected.clone(),
     };
     if let Some(resource) = resource {
@@ -551,7 +519,7 @@ mod tests {
 
         let ordered: Vec<&str> = state
             .sql
-            .filtered_resources()
+            .filtered_resources(&state.config)
             .iter()
             .map(|r| r.name.as_str())
             .collect();
@@ -568,7 +536,7 @@ mod tests {
 
         // Filter the pool away: the member loses its indent (no stranger
         // above it to indent under).
-        state.sql.filter = tui_input::Input::new("orders".into());
+        state.sql.resources_nav.filter = tui_input::Input::new("orders".into());
         let mut term = Terminal::new(TestBackend::new(160, 12)).unwrap();
         term.draw(|f| render(f, f.area(), &state, &theme)).unwrap();
         let buf = format!("{:?}", term.backend().buffer());
@@ -579,10 +547,10 @@ mod tests {
     fn filter_narrows_and_resets_via_esc() {
         let mut state = fixture();
         state.sql.resources = Some(vec![pool("pool-a"), pool("other")]);
-        state.sql.filter = tui_input::Input::new("pool".into());
-        assert_eq!(state.sql.filtered_resources().len(), 1);
-        state.sql.filter_active = true;
+        state.sql.resources_nav.filter = tui_input::Input::new("pool".into());
+        assert_eq!(state.sql.filtered_resources(&state.config).len(), 1);
+        state.sql.resources_nav.filter_active = true;
         assert!(handle(Action::Back, &mut state));
-        assert_eq!(state.sql.filter.value(), "");
+        assert_eq!(state.sql.resources_nav.filter.value(), "");
     }
 }

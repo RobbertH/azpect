@@ -16,46 +16,48 @@ use ratatui::Frame;
 use super::{name_col_width, truncate_ellipsis};
 use crate::azure::service_bus::{EntityKind, ServiceBusQueue, ServiceBusTopic};
 use crate::ui::events::Action;
+use crate::ui::list_nav::{ListAt, OWN_ID};
 use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Tab queues/topics  Enter subs (topics)  / filter  Esc back  r refresh  y yank  o portal  ? help";
+    "j/k move  Tab queues/topics  Enter subs (topics)  f fav  F favs-only  / filter  Esc back  r refresh  y yank  o portal  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
     let kind = state.service_bus.entity_kind;
     let kind_label = kind.label();
-    let filter_value = state.service_bus.entities_nav.filter.value();
-    let filter_active = state.service_bus.entities_nav.filter_active;
+    let nav = &state.service_bus.entities_nav;
 
     let (total, filtered_len) = match (state.service_bus.selected_namespace.as_ref(), kind) {
         (Some(ns), EntityKind::Queue) => (
             state.service_bus.queues.get(&ns.id).map(|v| v.len()),
-            state.service_bus.filtered_queues(&ns.id).len(),
+            state
+                .service_bus
+                .filtered_queues(&ns.id, &state.config)
+                .len(),
         ),
         (Some(ns), EntityKind::Topic) => (
             state.service_bus.topics.get(&ns.id).map(|v| v.len()),
-            state.service_bus.filtered_topics(&ns.id).len(),
+            state
+                .service_bus
+                .filtered_topics(&ns.id, &state.config)
+                .len(),
         ),
         (None, _) => (None, 0),
     };
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {filtered_len} of {t} "),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = nav.count_label(total, filtered_len);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(format!(" {kind_label} "), Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
         Span::styled("[Tab: switch]", Style::default().fg(theme.muted)),
         Span::raw(" "),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(ns) = state.service_bus.selected_namespace.as_ref() else {
         super::muted_line(frame, body_area, "no namespace selected.", theme);
@@ -102,12 +104,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, theme: &Theme) {
-    let filtered = state.service_bus.filtered_queues(ns_id);
+    let nav = &state.service_bus.entities_nav;
+    let filtered = state.service_bus.filtered_queues(ns_id, &state.config);
     if filtered.is_empty() {
-        let msg = if state.service_bus.entities_nav.filter.value().is_empty() {
-            "no queues in this namespace."
+        let msg = if nav.is_narrowed() {
+            nav.empty_note("queues")
         } else {
-            "no queues match the current filter."
+            "no queues in this namespace.".to_string()
         };
         super::muted_line(frame, area, msg, theme);
         return;
@@ -139,11 +142,6 @@ fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
     ])
     .style(theme.table_header());
 
-    let cursor = state
-        .service_bus
-        .entities_nav
-        .cursor
-        .min(filtered.len() - 1);
     let body_rows: Vec<Row> = filtered
         .iter()
         .map(|q| queue_row(q, name_w, theme))
@@ -157,11 +155,7 @@ fn render_queues(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
         header_row,
         body_rows,
         widths,
-        crate::ui::rows::Rows {
-            cursor,
-            len: filtered.len(),
-            view_top: &state.service_bus.entities_nav.view_top,
-        },
+        nav.rows(&filtered, OWN_ID, &state.config),
         state,
         theme,
     );
@@ -181,12 +175,13 @@ fn queue_row<'a>(q: &'a ServiceBusQueue, name_w: u16, theme: &Theme) -> Row<'a> 
 }
 
 fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, theme: &Theme) {
-    let filtered = state.service_bus.filtered_topics(ns_id);
+    let nav = &state.service_bus.entities_nav;
+    let filtered = state.service_bus.filtered_topics(ns_id, &state.config);
     if filtered.is_empty() {
-        let msg = if state.service_bus.entities_nav.filter.value().is_empty() {
-            "no topics in this namespace."
+        let msg = if nav.is_narrowed() {
+            nav.empty_note("topics")
         } else {
-            "no topics match the current filter."
+            "no topics in this namespace.".to_string()
         };
         super::muted_line(frame, area, msg, theme);
         return;
@@ -210,11 +205,6 @@ fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
     ];
     let header_row = Row::new(vec!["NAME", "STATUS", "SUBS", "SIZE"]).style(theme.table_header());
 
-    let cursor = state
-        .service_bus
-        .entities_nav
-        .cursor
-        .min(filtered.len() - 1);
     let body_rows: Vec<Row> = filtered
         .iter()
         .map(|t| topic_row(t, name_w, theme))
@@ -228,11 +218,7 @@ fn render_topics(frame: &mut Frame, area: Rect, state: &AppState, ns_id: &str, t
         header_row,
         body_rows,
         widths,
-        crate::ui::rows::Rows {
-            cursor,
-            len: filtered.len(),
-            view_top: &state.service_bus.entities_nav.view_top,
-        },
+        nav.rows(&filtered, OWN_ID, &state.config),
         state,
         theme,
     );
@@ -302,12 +288,12 @@ pub fn yank_text(state: &AppState) -> Option<String> {
     match state.service_bus.entity_kind {
         EntityKind::Queue => state
             .service_bus
-            .filtered_queues(&ns.id)
+            .filtered_queues(&ns.id, &state.config)
             .get(state.service_bus.entities_nav.cursor)
             .map(|q| q.name.clone()),
         EntityKind::Topic => state
             .service_bus
-            .filtered_topics(&ns.id)
+            .filtered_topics(&ns.id, &state.config)
             .get(state.service_bus.entities_nav.cursor)
             .map(|t| t.name.clone()),
     }
@@ -320,37 +306,33 @@ fn toggle_kind(state: &mut AppState) {
         EntityKind::Queue => EntityKind::Topic,
         EntityKind::Topic => EntityKind::Queue,
     };
-    state.service_bus.entities_nav.cursor = 0;
-    state.service_bus.entities_nav.filter = tui_input::Input::default();
+    state.service_bus.entities_nav.reset();
 }
 
-/// Length of the list currently on screen, after the active filter.
-fn current_len(state: &AppState) -> usize {
-    let Some(ns) = state.service_bus.selected_namespace.as_ref() else {
-        return 0;
-    };
-    match state.service_bus.entity_kind {
-        EntityKind::Queue => state.service_bus.filtered_queues(&ns.id).len(),
-        EntityKind::Topic => state.service_bus.filtered_topics(&ns.id).len(),
-    }
+/// What a key press acts on in whichever of the two lists is on screen.
+fn list_at(state: &AppState) -> Option<ListAt> {
+    let sb = &state.service_bus;
+    let ns_id = &sb.selected_namespace.as_ref()?.id;
+    let nav = &sb.entities_nav;
+    Some(match sb.entity_kind {
+        EntityKind::Queue => nav.at(&sb.filtered_queues(ns_id, &state.config), OWN_ID),
+        EntityKind::Topic => nav.at(&sb.filtered_topics(ns_id, &state.config), OWN_ID),
+    })
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    if state.service_bus.selected_namespace.is_none() {
+    let Some(at) = list_at(state) else {
         return false;
-    }
-    let len = current_len(state);
-
-    if let Some(consumed) = state.service_bus.entities_nav.filter_keys(action) {
+    };
+    if let Some(consumed) = state
+        .service_bus
+        .entities_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.service_bus.entities_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.service_bus.entities_nav.start_filter();
-            true
-        }
         Action::NextPanel | Action::PrevPanel => {
             toggle_kind(state);
             true
@@ -366,14 +348,13 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
                 let topic = ns_id.and_then(|id| {
                     state
                         .service_bus
-                        .filtered_topics(&id)
+                        .filtered_topics(&id, &state.config)
                         .get(state.service_bus.entities_nav.cursor)
                         .map(|t| t.name.clone())
                 });
                 if let Some(topic) = topic {
                     state.service_bus.selected_topic = Some(topic);
-                    state.service_bus.subscriptions_nav.cursor = 0;
-                    state.service_bus.subscriptions_nav.filter = tui_input::Input::default();
+                    state.service_bus.subscriptions_nav.reset();
                     state.view = View::ServiceBusSubscriptions;
                 }
             }

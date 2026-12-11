@@ -12,28 +12,28 @@ use ratatui::Frame;
 use super::{name_col_width, truncate_ellipsis};
 use crate::azure::cosmos::CosmosAccount;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{subscription_display_name, AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter databases  / filter  Esc back  r refresh  y yank id  ? help";
+    "j/k move  Enter databases  f fav  F favs-only  / filter  Esc back  r refresh  y yank id  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.cosmos.accounts_nav.filter.value();
-    let filter_active = state.cosmos.accounts_nav.filter_active;
+    let nav = &state.cosmos.accounts_nav;
     let total = state.cosmos.accounts.as_ref().map(|v| v.len());
-    let filtered = state.cosmos.filtered_accounts();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let filtered = state.cosmos.filtered_accounts(&state.config);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" cosmos db (sql/core) ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     if let Some(err) = state.cosmos.accounts_error.as_deref() {
         super::error_body(frame, body_area, err, theme);
@@ -57,12 +57,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             );
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no cosmos accounts match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("cosmos accounts"), theme);
         }
         Some(_) => {
             let show_sub_cols = state.selected_subscription.is_none();
@@ -98,7 +93,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
             let header_row = Row::new(headers).style(theme.table_header());
 
-            let cursor = state.cosmos.accounts_nav.cursor.min(filtered.len() - 1);
             let body_rows: Vec<Row> = filtered
                 .iter()
                 .map(|acc| build_row(acc, state, show_sub_cols, name_w, theme))
@@ -112,11 +106,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.cosmos.accounts_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -173,29 +163,27 @@ fn format_date(dt: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 }
 
 pub fn handle(action: Action, state: &mut AppState) -> bool {
-    let len = state.cosmos.filtered_accounts().len();
-
-    if let Some(consumed) = state.cosmos.accounts_nav.filter_keys(action) {
+    let filtered = state.cosmos.filtered_accounts(&state.config);
+    let at = state.cosmos.accounts_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .cosmos
+        .accounts_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.cosmos.accounts_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.cosmos.accounts_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             let account = state
                 .cosmos
-                .filtered_accounts()
+                .filtered_accounts(&state.config)
                 .get(state.cosmos.accounts_nav.cursor)
                 .copied()
                 .cloned();
             if let Some(account) = account {
                 state.cosmos.selected_account = Some(account);
-                state.cosmos.databases_nav.cursor = 0;
-                state.cosmos.databases_nav.filter = tui_input::Input::default();
+                state.cosmos.databases_nav.reset();
                 state.view = View::CosmosDatabases;
             }
             true

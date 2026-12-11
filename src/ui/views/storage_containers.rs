@@ -25,7 +25,7 @@ use crate::ui::views::detail::format_count;
 use crate::ui::views::storage_account_overview::human_bytes;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter blobs  l access log  c size  C size all  / filter  Esc back  r refresh  y yank name  ? help";
+    "j/k move  Enter blobs  l access log  c size  C size all  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  ? help";
 
 // Header strip is rendered by `Table::header(...)` and shares the same
 // `Constraint` array as the body cells — there is no separate `Paragraph`
@@ -38,8 +38,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     // Block title shows total count plus a `· N of M ` ratio whenever the
     // filter is narrowing the set, and a `/{filter}` chip when there's a
     // value. Mirrors the storage-accounts view's title layout.
-    let filter_value = state.storage.containers_nav.filter.value();
-    let filter_active = state.storage.containers_nav.filter_active;
+    let nav = &state.storage.containers_nav;
     let total = state
         .storage
         .selected_account
@@ -50,18 +49,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .storage
         .selected_account
         .as_ref()
-        .map(|a| state.storage.filtered_containers(&a.id))
+        .map(|a| state.storage.filtered_containers(&a.id, &state.config))
         .unwrap_or_default();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" containers ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
     // Carve off a 1-row strip for the filter input when active.
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(account) = state.storage.selected_account.as_ref() else {
         super::muted_line(frame, body_area, "no storage account selected.", theme);
@@ -95,12 +94,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Some(_) if filtered.is_empty() => {
             // Underlying list is non-empty but the active filter matched
             // nothing. Mirrors the storage-accounts no-match copy.
-            super::muted_line(
-                frame,
-                body_area,
-                "no containers match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("containers"), theme);
         }
         Some(_) => {
             let widths = [
@@ -144,7 +138,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.storage.containers_nav.cursor.min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
             crate::ui::rows::render_list(
@@ -153,11 +146,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.storage.containers_nav.view_top,
-                },
+                nav.rows(&filtered, &account.id, &state.config),
                 state,
                 theme,
             );
@@ -255,31 +244,32 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
 
     // Navigation operates on the filtered slice so the cursor never points
     // past the end of what's rendered. Mirrors `storage_accounts::handle`.
-    let len = state.storage.filtered_containers(&account_id).len();
 
-    if let Some(consumed) = state.storage.containers_nav.filter_keys(action) {
+    let filtered = state
+        .storage
+        .filtered_containers(&account_id, &state.config);
+    let at = state.storage.containers_nav.at(&filtered, &account_id);
+    if let Some(consumed) = state
+        .storage
+        .containers_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.storage.containers_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.storage.containers_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             // Resolve via the filtered slice so the cursor's row matches what
             // the user actually sees on screen.
             let container_name = state
                 .storage
-                .filtered_containers(&account_id)
+                .filtered_containers(&account_id, &state.config)
                 .get(state.storage.containers_nav.cursor)
                 .map(|c| c.name.clone());
             if let Some(name) = container_name {
                 state.storage.selected_container = Some(name);
                 state.storage.blobs_prefix.clear();
-                state.storage.blobs_nav.cursor = 0;
-                state.storage.blobs_nav.filter = tui_input::Input::default();
+                state.storage.blobs_nav.reset();
                 state.view = View::StorageBlobs;
             }
             true
@@ -289,7 +279,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // to that container.
             let container_name = state
                 .storage
-                .filtered_containers(&account_id)
+                .filtered_containers(&account_id, &state.config)
                 .get(state.storage.containers_nav.cursor)
                 .map(|c| c.name.clone());
             if let Some(name) = container_name {
@@ -540,7 +530,7 @@ mod tests {
             tui_input::Input::default().with_value("LOG".to_string());
         let names: Vec<&str> = state
             .storage
-            .filtered_containers("/subs/x/rg/y/sa/acct1")
+            .filtered_containers("/subs/x/rg/y/sa/acct1", &state.config)
             .iter()
             .map(|c| c.name.as_str())
             .collect();

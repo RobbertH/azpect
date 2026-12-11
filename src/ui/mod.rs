@@ -5,6 +5,7 @@ pub mod app;
 pub mod breadcrumb;
 pub mod clipboard;
 pub mod events;
+pub mod list_nav;
 pub mod pager;
 pub mod rows;
 pub mod state;

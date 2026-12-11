@@ -16,13 +16,12 @@ use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter tags  l access log  / filter  Esc back  r refresh  y yank name  ? help";
+    "j/k move  Enter tags  l access log  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.registry.repositories_nav.filter.value();
-    let filter_active = state.registry.repositories_nav.filter_active;
+    let nav = &state.registry.repositories_nav;
     let total = state
         .registry
         .selected_registry
@@ -33,14 +32,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         .registry
         .selected_registry
         .as_ref()
-        .map(|r| state.registry.filtered_repositories(&r.id))
+        .map(|r| state.registry.filtered_repositories(&r.id, &state.config))
         .unwrap_or_default();
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" repositories ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     // Say why the activity columns are blank rather than leave bare dashes.
     if let Some(note) = state
         .registry
@@ -52,7 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     }
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(registry) = state.registry.selected_registry.as_ref() else {
         super::muted_line(frame, body_area, "no registry selected.", theme);
@@ -79,12 +78,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(frame, body_area, "no repositories in this registry.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no repositories match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("repositories"), theme);
         }
         Some(_) => {
             // Activity columns come from one summarize over the registry's
@@ -116,11 +110,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state
-                .registry
-                .repositories_nav
-                .cursor
-                .min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
             crate::ui::rows::render_list(
@@ -129,11 +118,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.registry.repositories_nav.view_top,
-                },
+                nav.rows(&filtered, &registry.id, &state.config),
                 state,
                 theme,
             );
@@ -205,28 +190,29 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     else {
         return false;
     };
-    let len = state.registry.filtered_repositories(&registry_id).len();
 
-    if let Some(consumed) = state.registry.repositories_nav.filter_keys(action) {
+    let filtered = state
+        .registry
+        .filtered_repositories(&registry_id, &state.config);
+    let at = state.registry.repositories_nav.at(&filtered, &registry_id);
+    if let Some(consumed) = state
+        .registry
+        .repositories_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.registry.repositories_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.registry.repositories_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             let repo = state
                 .registry
-                .filtered_repositories(&registry_id)
+                .filtered_repositories(&registry_id, &state.config)
                 .get(state.registry.repositories_nav.cursor)
                 .map(|r| r.name.clone());
             if let Some(name) = repo {
                 state.registry.selected_repository = Some(name);
-                state.registry.tags_nav.cursor = 0;
-                state.registry.tags_nav.filter = tui_input::Input::default();
+                state.registry.tags_nav.reset();
                 state.view = View::RegistryTags;
             }
             true
@@ -236,7 +222,7 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
             // that repository.
             let repo = state
                 .registry
-                .filtered_repositories(&registry_id)
+                .filtered_repositories(&registry_id, &state.config)
                 .get(state.registry.repositories_nav.cursor)
                 .map(|r| r.name.clone());
             if let Some(name) = repo {

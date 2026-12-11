@@ -12,17 +12,17 @@ use super::storage_account_overview::human_count;
 use super::{name_col_width, truncate_ellipsis};
 use crate::azure::cosmos::CosmosContainer;
 use crate::ui::events::Action;
+use crate::ui::list_nav::OWN_ID;
 use crate::ui::state::{AppState, CosmosCache, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter items  / filter  Esc back  r refresh  y yank name  ? help";
+    "j/k move  Enter items  f fav  F favs-only  / filter  Esc back  r refresh  y yank name  ? help";
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let filter_value = state.cosmos.containers_nav.filter.value();
-    let filter_active = state.cosmos.containers_nav.filter_active;
+    let nav = &state.cosmos.containers_nav;
     let cache_key = state
         .cosmos
         .selected_account
@@ -37,18 +37,18 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         state.cosmos.selected_account.as_ref(),
         state.cosmos.selected_database.as_deref(),
     ) {
-        (Some(a), Some(db)) => state.cosmos.filtered_containers(&a.id, db),
+        (Some(a), Some(db)) => state.cosmos.filtered_containers(&a.id, db, &state.config),
         _ => Vec::new(),
     };
-    let count_label = super::count_label(total, filtered.len(), filter_value);
+    let count_label = nav.count_label(total, filtered.len());
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" containers ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[0], title_spans, theme);
 
-    let body_area = super::filter_box(frame, inner, filter_active, filter_value, theme);
+    let body_area = nav.filter_box(frame, inner, theme);
 
     let Some(key) = cache_key else {
         super::muted_line(frame, body_area, "no database selected.", theme);
@@ -75,12 +75,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(frame, body_area, "no containers in this database.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                body_area,
-                "no containers match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, body_area, nav.empty_note("containers"), theme);
         }
         Some(_) => {
             // CONTAINER absorbs the leftover width; on a narrow terminal it
@@ -138,7 +133,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 })
                 .collect();
 
-            let cursor = state.cosmos.containers_nav.cursor.min(filtered.len() - 1);
             // Offset persisted across frames so the window only scrolls when the
             // cursor pushes against an edge (ratatui reconciles it during render).
             crate::ui::rows::render_list(
@@ -147,11 +141,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 header_row,
                 body_rows,
                 widths,
-                crate::ui::rows::Rows {
-                    cursor,
-                    len: filtered.len(),
-                    view_top: &state.cosmos.containers_nav.view_top,
-                },
+                nav.rows(&filtered, OWN_ID, &state.config),
                 state,
                 theme,
             );
@@ -202,22 +192,24 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     else {
         return false;
     };
-    let len = state.cosmos.filtered_containers(&account_id, &db).len();
 
-    if let Some(consumed) = state.cosmos.containers_nav.filter_keys(action) {
+    let filtered = state
+        .cosmos
+        .filtered_containers(&account_id, &db, &state.config);
+    let at = state.cosmos.containers_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .cosmos
+        .containers_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        _ if super::move_cursor(action, &mut state.cosmos.containers_nav.cursor, len) => true,
-        Action::StartSearch => {
-            state.cosmos.containers_nav.start_filter();
-            true
-        }
         Action::OpenSelected => {
             let coll = state
                 .cosmos
-                .filtered_containers(&account_id, &db)
+                .filtered_containers(&account_id, &db, &state.config)
                 .get(state.cosmos.containers_nav.cursor)
                 .map(|c| c.name.clone());
             if let Some(name) = coll {

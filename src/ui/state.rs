@@ -11,6 +11,7 @@ use crate::azure::metrics::{MetricKind, MetricSeries, TimeRange};
 use crate::azure::resources::Resource;
 use crate::azure::subscriptions::Subscription;
 use crate::config::Config;
+use crate::ui::list_nav::{contains, ListNav, OWN_ID};
 
 /// One of the top-level resource categories the app surfaces. Adding a new
 /// resource type means: define a new `Category` variant, list its views via
@@ -225,13 +226,13 @@ impl Category {
     /// cursor at the top instead of stale positions from a prior session.
     pub fn reset_root_cursor(self, state: &mut AppState) {
         match self {
-            Category::Apis => state.list_cursor = 0,
+            Category::Apis => state.resources_nav.cursor = 0,
             Category::Storage => state.storage.accounts_nav.cursor = 0,
             Category::Registries => state.registry.registries_nav.cursor = 0,
             Category::Cosmos => state.cosmos.accounts_nav.cursor = 0,
             Category::KeyVaults => state.key_vault.vaults_nav.cursor = 0,
             Category::ServiceBus => state.service_bus.namespaces_nav.cursor = 0,
-            Category::Sql => state.sql.cursor = 0,
+            Category::Sql => state.sql.resources_nav.cursor = 0,
             Category::LogicApps => state.logic_apps.workflows_nav.cursor = 0,
             Category::AppRegistrations => state.app_reg.apps_nav.cursor = 0,
         }
@@ -830,14 +831,14 @@ pub struct ApimCache {
     pub apis_pending: HashSet<String>,
     pub apis_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the apis list.
-    pub apis_nav: crate::ui::rows::ListNav,
+    pub apis_nav: ListNav,
 
     /// Keyed by API resource id (`{service}/apis/{apiName}`).
     pub operations: HashMap<String, Vec<crate::azure::apim::Operation>>,
     pub operations_pending: HashSet<String>,
     pub operations_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the operations list.
-    pub operations_nav: crate::ui::rows::ListNav,
+    pub operations_nav: ListNav,
     /// Which API the operations view is currently drilling into. Pinned when
     /// the user opens an API from `ApimApis` so navigating back to that view
     /// doesn't lose track. `None` outside the operations/policy views.
@@ -856,40 +857,35 @@ impl ApimCache {
     /// Apply `apis_nav.filter` to the APIs under `service_id`. Case-insensitive
     /// substring match over display name, gateway path, and slug; empty filter
     /// returns everything. Mirrors `StorageCache::filtered_accounts`.
-    pub fn filtered_apis(&self, service_id: &str) -> Vec<&crate::azure::apim::Api> {
-        let needle = self.apis_nav.filter.value().to_lowercase();
-        match self.apis.get(service_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|a| {
-                    needle.is_empty()
-                        || a.display_name.to_lowercase().contains(&needle)
-                        || a.path.to_lowercase().contains(&needle)
-                        || a.name.to_lowercase().contains(&needle)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_apis(
+        &self,
+        service_id: &str,
+        config: &Config,
+    ) -> Vec<&crate::azure::apim::Api> {
+        let rows = self.apis.get(service_id).into_iter().flatten();
+        self.apis_nav.narrow(rows, OWN_ID, config, |api, needle| {
+            contains(&api.display_name, needle)
+                || contains(&api.path, needle)
+                || contains(&api.name, needle)
+        })
     }
 
     /// Apply `operations_nav.filter` to the operations under `api_id`.
     /// Case-insensitive substring match over display name, URL template, HTTP
     /// method, and slug; empty filter returns everything.
-    pub fn filtered_operations(&self, api_id: &str) -> Vec<&crate::azure::apim::Operation> {
-        let needle = self.operations_nav.filter.value().to_lowercase();
-        match self.operations.get(api_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|o| {
-                    needle.is_empty()
-                        || o.display_name.to_lowercase().contains(&needle)
-                        || o.url_template.to_lowercase().contains(&needle)
-                        || o.method.to_lowercase().contains(&needle)
-                        || o.name.to_lowercase().contains(&needle)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_operations(
+        &self,
+        api_id: &str,
+        config: &Config,
+    ) -> Vec<&crate::azure::apim::Operation> {
+        let rows = self.operations.get(api_id).into_iter().flatten();
+        self.operations_nav
+            .narrow(rows, OWN_ID, config, |op, needle| {
+                contains(&op.display_name, needle)
+                    || contains(&op.url_template, needle)
+                    || contains(&op.method, needle)
+                    || contains(&op.name, needle)
+            })
     }
 }
 
@@ -925,7 +921,7 @@ pub struct StorageCache {
     pub accounts_pending: bool,
     pub accounts_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the accounts list.
-    pub accounts_nav: crate::ui::rows::ListNav,
+    pub accounts_nav: ListNav,
     /// Pinned account the user drilled into. Carried across the rest of the
     /// chain so per-resource fetches keep using the same account name even if
     /// the cursor in `StorageAccounts` moves.
@@ -944,7 +940,7 @@ pub struct StorageCache {
     pub containers_pending: HashSet<String>,
     pub containers_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the containers list.
-    pub containers_nav: crate::ui::rows::ListNav,
+    pub containers_nav: ListNav,
     /// Pinned container name the user drilled into.
     pub selected_container: Option<String>,
 
@@ -980,7 +976,7 @@ pub struct StorageCache {
     /// spawns the next page (view handlers can't spawn tasks).
     pub blobs_fetch_more: bool,
     /// Cursor, scroll offset and `/` filter of the blobs list.
-    pub blobs_nav: crate::ui::rows::ListNav,
+    pub blobs_nav: ListNav,
     /// Column + direction the blobs table is sorted by. Folders always sort
     /// above blobs; the direction applies to them only on the NAME column.
     pub blobs_sort: BlobSort,
@@ -999,7 +995,7 @@ pub struct StorageCache {
     pub queues_pending: HashSet<String>,
     pub queues_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the queues list.
-    pub queues_nav: crate::ui::rows::ListNav,
+    pub queues_nav: ListNav,
     /// Pinned queue name the user drilled into.
     pub selected_queue: Option<String>,
 
@@ -1157,15 +1153,15 @@ impl StorageCache {
     /// Apply `accounts_nav.filter` to `accounts` as a case-insensitive substring
     /// match on the account name. Returns an empty vector when accounts
     /// haven't been fetched yet. An empty filter passes everything through.
-    pub fn filtered_accounts(&self) -> Vec<&crate::azure::storage::StorageAccount> {
-        let needle = self.accounts_nav.filter.value().to_lowercase();
-        match self.accounts.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_accounts(
+        &self,
+        config: &Config,
+    ) -> Vec<&crate::azure::storage::StorageAccount> {
+        let rows = self.accounts.as_ref().into_iter().flatten();
+        self.accounts_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `containers_nav.filter` to the containers under `account_id` as a
@@ -1175,29 +1171,32 @@ impl StorageCache {
     pub fn filtered_containers(
         &self,
         account_id: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::storage::BlobContainer> {
-        let needle = self.containers_nav.filter.value().to_lowercase();
-        match self.containers.get(account_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.containers.get(account_id).into_iter().flatten();
+        self.containers_nav
+            .narrow(rows, account_id, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `queues_nav.filter` to the queues under `account_id` — the same
     /// case-insensitive name match as [`Self::filtered_containers`].
-    pub fn filtered_queues(&self, account_id: &str) -> Vec<&crate::azure::storage::StorageQueue> {
-        let needle = self.queues_nav.filter.value().to_lowercase();
-        match self.queues.get(account_id) {
-            Some(listing) => listing
-                .queues
-                .iter()
-                .filter(|q| needle.is_empty() || q.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_queues(
+        &self,
+        account_id: &str,
+        config: &Config,
+    ) -> Vec<&crate::azure::storage::StorageQueue> {
+        let rows = self
+            .queues
+            .get(account_id)
+            .map(|listing| &listing.queues)
+            .into_iter()
+            .flatten();
+        self.queues_nav
+            .narrow(rows, account_id, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// The rows of the current folder as the table shows them: `blobs_nav.filter`
@@ -1205,22 +1204,29 @@ impl StorageCache {
     /// folders first (by name), then blobs ordered by `blobs_sort` with the
     /// name as tie-break. Returns an empty vector when the folder hasn't
     /// been fetched yet. An empty filter passes everything through.
-    pub fn visible_blob_rows(&self, account: &str, container: &str) -> Vec<BlobRow<'_>> {
+    pub fn visible_blob_rows(
+        &self,
+        account: &str,
+        container: &str,
+        config: &Config,
+    ) -> Vec<BlobRow<'_>> {
         let Some(page) = self.current_blob_listing(account, container) else {
             return Vec::new();
         };
         let prefix = self.blobs_prefix.as_str();
-        let needle = self.blobs_nav.filter.value().to_lowercase();
-        let passes = |row: &BlobRow<'_>| {
-            needle.is_empty() || row.display_name(prefix).to_lowercase().contains(&needle)
-        };
+        let parent = Self::blobs_key(account, container);
+        let passes = self
+            .blobs_nav
+            .passes(&parent, config, |row: &BlobRow<'_>, needle| {
+                contains(row.display_name(prefix), needle)
+            });
         let sort = self.blobs_sort;
 
         let mut folders: Vec<BlobRow<'_>> = page
             .prefixes
             .iter()
             .map(|p| BlobRow::Folder(p.as_str()))
-            .filter(passes)
+            .filter(&passes)
             .collect();
         folders.sort_by(|a, b| a.full_name().cmp(b.full_name()));
         if sort.column == BlobSortColumn::Name && sort.descending {
@@ -1279,7 +1285,7 @@ pub struct RegistryCache {
     pub registries_pending: bool,
     pub registries_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the registries list.
-    pub registries_nav: crate::ui::rows::ListNav,
+    pub registries_nav: ListNav,
     /// Pinned registry the user drilled into.
     pub selected_registry: Option<crate::azure::registries::Registry>,
 
@@ -1288,7 +1294,7 @@ pub struct RegistryCache {
     pub repositories_pending: HashSet<String>,
     pub repositories_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the repositories list.
-    pub repositories_nav: crate::ui::rows::ListNav,
+    pub repositories_nav: ListNav,
     /// Pinned repository name the user drilled into.
     pub selected_repository: Option<String>,
 
@@ -1297,7 +1303,7 @@ pub struct RegistryCache {
     pub tags_pending: HashSet<String>,
     pub tags_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the tags list.
-    pub tags_nav: crate::ui::rows::ListNav,
+    pub tags_nav: ListNav,
 
     /// The access-logs view (`l` on a registry or repository).
     pub access: crate::ui::access_log::AccessLog<crate::azure::registry_logs::AccessEvent, String>,
@@ -1373,15 +1379,12 @@ impl RegistryCache {
     /// substring match on the registry name. Returns an empty vector when
     /// registries haven't been fetched yet. An empty filter passes everything
     /// through.
-    pub fn filtered_registries(&self) -> Vec<&crate::azure::registries::Registry> {
-        let needle = self.registries_nav.filter.value().to_lowercase();
-        match self.registries.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_registries(&self, config: &Config) -> Vec<&crate::azure::registries::Registry> {
+        let rows = self.registries.as_ref().into_iter().flatten();
+        self.registries_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `repositories_nav.filter` to the repositories under `registry_id` as
@@ -1389,15 +1392,13 @@ impl RegistryCache {
     pub fn filtered_repositories(
         &self,
         registry_id: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::registries::Repository> {
-        let needle = self.repositories_nav.filter.value().to_lowercase();
-        match self.repositories.get(registry_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|r| needle.is_empty() || r.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.repositories.get(registry_id).into_iter().flatten();
+        self.repositories_nav
+            .narrow(rows, registry_id, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `tags_nav.filter` to the tags under `(registry_id, repository)` as a
@@ -1406,16 +1407,13 @@ impl RegistryCache {
         &self,
         registry_id: &str,
         repository: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::registries::Tag> {
-        let needle = self.tags_nav.filter.value().to_lowercase();
         let key = Self::tags_key(registry_id, repository);
-        match self.tags.get(&key) {
-            Some(rows) => rows
-                .iter()
-                .filter(|t| needle.is_empty() || t.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.tags.get(&key).into_iter().flatten();
+        self.tags_nav.narrow(rows, &key, config, |row, needle| {
+            contains(&row.name, needle)
+        })
     }
 
     /// Reset the access-logs view for entering it fresh on the pinned
@@ -1443,7 +1441,7 @@ pub struct CosmosCache {
     pub accounts_pending: bool,
     pub accounts_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the accounts list.
-    pub accounts_nav: crate::ui::rows::ListNav,
+    pub accounts_nav: ListNav,
     /// Pinned account the user drilled into.
     pub selected_account: Option<crate::azure::cosmos::CosmosAccount>,
 
@@ -1452,7 +1450,7 @@ pub struct CosmosCache {
     pub databases_pending: HashSet<String>,
     pub databases_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the databases list.
-    pub databases_nav: crate::ui::rows::ListNav,
+    pub databases_nav: ListNav,
     /// Pinned database name the user drilled into.
     pub selected_database: Option<String>,
 
@@ -1461,7 +1459,7 @@ pub struct CosmosCache {
     pub containers_pending: HashSet<String>,
     pub containers_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the containers list.
-    pub containers_nav: crate::ui::rows::ListNav,
+    pub containers_nav: ListNav,
     /// Pinned container name the user drilled into.
     pub selected_container: Option<String>,
 
@@ -1503,30 +1501,25 @@ impl CosmosCache {
 
     /// Apply `accounts_nav.filter` to `accounts` as a case-insensitive substring
     /// match on the account name. Empty filter passes everything through.
-    pub fn filtered_accounts(&self) -> Vec<&crate::azure::cosmos::CosmosAccount> {
-        let needle = self.accounts_nav.filter.value().to_lowercase();
-        match self.accounts.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_accounts(&self, config: &Config) -> Vec<&crate::azure::cosmos::CosmosAccount> {
+        let rows = self.accounts.as_ref().into_iter().flatten();
+        self.accounts_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `databases_nav.filter` to the databases under `account_id`.
     pub fn filtered_databases(
         &self,
         account_id: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::cosmos::CosmosDatabase> {
-        let needle = self.databases_nav.filter.value().to_lowercase();
-        match self.databases.get(account_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|d| needle.is_empty() || d.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.databases.get(account_id).into_iter().flatten();
+        self.databases_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Items of the preview under `key` that match `items_filter`
@@ -1555,16 +1548,14 @@ impl CosmosCache {
         &self,
         account_id: &str,
         db: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::cosmos::CosmosContainer> {
-        let needle = self.containers_nav.filter.value().to_lowercase();
         let key = Self::containers_key(account_id, db);
-        match self.containers.get(&key) {
-            Some(rows) => rows
-                .iter()
-                .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.containers.get(&key).into_iter().flatten();
+        self.containers_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 }
 
@@ -1597,7 +1588,7 @@ pub struct LogicAppsCache {
     pub workflows_pending: bool,
     pub workflows_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the workflows list.
-    pub workflows_nav: crate::ui::rows::ListNav,
+    pub workflows_nav: ListNav,
     /// Workflow pinned by Enter; everything below is scoped to it.
     pub selected_workflow: Option<crate::azure::logic_apps::LogicApp>,
 
@@ -1642,15 +1633,12 @@ impl LogicAppsCache {
     }
 
     /// Apply `workflows_nav.filter` (case-insensitive substring on the name).
-    pub fn filtered_workflows(&self) -> Vec<&crate::azure::logic_apps::LogicApp> {
-        let needle = self.workflows_nav.filter.value().to_lowercase();
-        match &self.workflows {
-            Some(rows) => rows
-                .iter()
-                .filter(|w| needle.is_empty() || w.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_workflows(&self, config: &Config) -> Vec<&crate::azure::logic_apps::LogicApp> {
+        let rows = self.workflows.as_ref().into_iter().flatten();
+        self.workflows_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 }
 
@@ -1668,7 +1656,7 @@ pub struct KeyVaultCache {
     pub vaults_pending: bool,
     pub vaults_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the vaults list.
-    pub vaults_nav: crate::ui::rows::ListNav,
+    pub vaults_nav: ListNav,
     /// Pinned vault the user drilled into.
     pub selected_vault: Option<crate::azure::key_vault::KeyVault>,
 
@@ -1692,7 +1680,7 @@ pub struct KeyVaultCache {
     pub items_pending: HashSet<String>,
     pub items_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the items list.
-    pub items_nav: crate::ui::rows::ListNav,
+    pub items_nav: ListNav,
 
     /// `Some(_)` while a secret-value reveal modal is open (Enter / `x` on a
     /// secret row). Holds the async fetch lifecycle so the modal can show a
@@ -1743,29 +1731,25 @@ impl KeyVaultCache {
 
     /// Apply `vaults_nav.filter` to `vaults` as a case-insensitive substring match
     /// on the vault name. Empty filter passes everything through.
-    pub fn filtered_vaults(&self) -> Vec<&crate::azure::key_vault::KeyVault> {
-        let needle = self.vaults_nav.filter.value().to_lowercase();
-        match self.vaults.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|v| needle.is_empty() || v.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_vaults(&self, config: &Config) -> Vec<&crate::azure::key_vault::KeyVault> {
+        let rows = self.vaults.as_ref().into_iter().flatten();
+        self.vaults_nav.narrow(rows, OWN_ID, config, |row, needle| {
+            contains(&row.name, needle)
+        })
     }
 
     /// Apply `items_filter` to the items under `(vault_id, items_kind)` as a
     /// case-insensitive substring match on the item name.
-    pub fn filtered_items(&self, vault_id: &str) -> Vec<&crate::azure::key_vault::KeyVaultItem> {
-        let needle = self.items_nav.filter.value().to_lowercase();
+    pub fn filtered_items(
+        &self,
+        vault_id: &str,
+        config: &Config,
+    ) -> Vec<&crate::azure::key_vault::KeyVaultItem> {
         let key = Self::items_key(vault_id, self.items_kind);
-        match self.items.get(&key) {
-            Some(rows) => rows
-                .iter()
-                .filter(|i| needle.is_empty() || i.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.items.get(&key).into_iter().flatten();
+        self.items_nav.narrow(rows, &key, config, |row, needle| {
+            contains(&row.name, needle)
+        })
     }
 }
 
@@ -1785,7 +1769,7 @@ pub struct AppRegistrationCache {
     pub apps_pending: bool,
     pub apps_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the apps list.
-    pub apps_nav: crate::ui::rows::ListNav,
+    pub apps_nav: ListNav,
     /// Pinned app the user drilled into.
     pub selected_app: Option<crate::azure::app_registrations::AppRegistration>,
 
@@ -1858,19 +1842,14 @@ impl Default for AppRegistrationCache {
 impl AppRegistrationCache {
     /// Apply `apps_nav.filter` to `apps` as a case-insensitive substring match on
     /// the display name and app id. Empty filter passes everything through.
-    pub fn filtered_apps(&self) -> Vec<&crate::azure::app_registrations::AppRegistration> {
-        let needle = self.apps_nav.filter.value().to_lowercase();
-        match self.apps.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|a| {
-                    needle.is_empty()
-                        || a.display_name.to_lowercase().contains(&needle)
-                        || a.app_id.to_lowercase().contains(&needle)
-                })
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_apps(
+        &self,
+        config: &Config,
+    ) -> Vec<&crate::azure::app_registrations::AppRegistration> {
+        let rows = self.apps.iter().flatten();
+        self.apps_nav.narrow(rows, OWN_ID, config, |app, needle| {
+            contains(&app.display_name, needle) || contains(&app.app_id, needle)
+        })
     }
 
     /// Sign-in events with the client-side kind filter applied — what the
@@ -1927,7 +1906,7 @@ pub struct ServiceBusCache {
     pub namespaces_pending: bool,
     pub namespaces_error: Option<String>,
     /// Cursor, scroll offset and `/` filter of the namespaces list.
-    pub namespaces_nav: crate::ui::rows::ListNav,
+    pub namespaces_nav: ListNav,
     /// Pinned namespace the user drilled into.
     pub selected_namespace: Option<crate::azure::service_bus::ServiceBusNamespace>,
 
@@ -1935,7 +1914,7 @@ pub struct ServiceBusCache {
     /// Tab / Shift-Tab.
     pub entity_kind: crate::azure::service_bus::EntityKind,
     /// Cursor, scroll offset and `/` filter of the entities list.
-    pub entities_nav: crate::ui::rows::ListNav,
+    pub entities_nav: ListNav,
 
     /// Queues keyed by namespace resource id.
     pub queues: HashMap<String, Vec<crate::azure::service_bus::ServiceBusQueue>>,
@@ -1955,7 +1934,7 @@ pub struct ServiceBusCache {
     pub subscriptions_pending: HashSet<String>,
     pub subscriptions_error: HashMap<String, String>,
     /// Cursor, scroll offset and `/` filter of the subscriptions list.
-    pub subscriptions_nav: crate::ui::rows::ListNav,
+    pub subscriptions_nav: ListNav,
 }
 
 impl ServiceBusCache {
@@ -1966,45 +1945,41 @@ impl ServiceBusCache {
 
     /// Apply `namespaces_nav.filter` to `namespaces` as a case-insensitive
     /// substring match on the namespace name. Empty filter passes everything.
-    pub fn filtered_namespaces(&self) -> Vec<&crate::azure::service_bus::ServiceBusNamespace> {
-        let needle = self.namespaces_nav.filter.value().to_lowercase();
-        match self.namespaces.as_ref() {
-            Some(rows) => rows
-                .iter()
-                .filter(|n| needle.is_empty() || n.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+    pub fn filtered_namespaces(
+        &self,
+        config: &Config,
+    ) -> Vec<&crate::azure::service_bus::ServiceBusNamespace> {
+        let rows = self.namespaces.as_ref().into_iter().flatten();
+        self.namespaces_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `entities_nav.filter` to the queues under `namespace_id`.
     pub fn filtered_queues(
         &self,
         namespace_id: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::service_bus::ServiceBusQueue> {
-        let needle = self.entities_nav.filter.value().to_lowercase();
-        match self.queues.get(namespace_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|q| needle.is_empty() || q.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.queues.get(namespace_id).into_iter().flatten();
+        self.entities_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `entities_nav.filter` to the topics under `namespace_id`.
     pub fn filtered_topics(
         &self,
         namespace_id: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::service_bus::ServiceBusTopic> {
-        let needle = self.entities_nav.filter.value().to_lowercase();
-        match self.topics.get(namespace_id) {
-            Some(rows) => rows
-                .iter()
-                .filter(|t| needle.is_empty() || t.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.topics.get(namespace_id).into_iter().flatten();
+        self.entities_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 
     /// Apply `subscriptions_nav.filter` to the subscriptions under
@@ -2013,16 +1988,14 @@ impl ServiceBusCache {
         &self,
         namespace_id: &str,
         topic: &str,
+        config: &Config,
     ) -> Vec<&crate::azure::service_bus::ServiceBusSubscription> {
-        let needle = self.subscriptions_nav.filter.value().to_lowercase();
         let key = Self::subscriptions_key(namespace_id, topic);
-        match self.subscriptions.get(&key) {
-            Some(rows) => rows
-                .iter()
-                .filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle))
-                .collect(),
-            None => Vec::new(),
-        }
+        let rows = self.subscriptions.get(&key).into_iter().flatten();
+        self.subscriptions_nav
+            .narrow(rows, OWN_ID, config, |row, needle| {
+                contains(&row.name, needle)
+            })
     }
 }
 
@@ -2037,11 +2010,8 @@ pub struct SqlCache {
     pub resources: Option<Vec<crate::azure::sql::SqlResource>>,
     pub pending: bool,
     pub error: Option<String>,
-    pub cursor: usize,
-    /// Persisted table scroll offset — see `ListNav::view_top`.
-    pub view_top: Cell<usize>,
-    pub filter: Input,
-    pub filter_active: bool,
+    /// Cursor, scroll offset and narrowing of the list.
+    pub resources_nav: ListNav,
     /// Row the user drilled into — pinned so a background list refresh that
     /// reorders the list can't retarget the open detail view.
     pub selected: Option<crate::azure::sql::SqlResource>,
@@ -2327,19 +2297,13 @@ impl SqlCache {
     /// view indents those). A member whose pool didn't survive the filter
     /// sorts as a standalone row. Empty filter passes everything; returns
     /// empty when nothing's been fetched yet.
-    pub fn filtered_resources(&self) -> Vec<&crate::azure::sql::SqlResource> {
-        let needle = self.filter.value().to_lowercase();
-        let Some(rows) = self.resources.as_ref() else {
-            return Vec::new();
-        };
-        let mut out: Vec<&crate::azure::sql::SqlResource> = rows
-            .iter()
-            .filter(|r| {
-                needle.is_empty()
-                    || r.name.to_lowercase().contains(&needle)
-                    || r.server.to_lowercase().contains(&needle)
-            })
-            .collect();
+    pub fn filtered_resources(&self, config: &Config) -> Vec<&crate::azure::sql::SqlResource> {
+        let rows = self.resources.iter().flatten();
+        let mut out = self
+            .resources_nav
+            .narrow(rows, OWN_ID, config, |r, needle| {
+                contains(&r.name, needle) || contains(&r.server, needle)
+            });
         let pool_ids = Self::pool_ids(&out);
         // Group key: pooled databases adopt their pool's leaf name and sort
         // *after* it (rank 1); pools and standalone databases interleave by
@@ -2374,8 +2338,11 @@ impl SqlCache {
     }
 
     /// The row currently under the cursor in the filtered list.
-    pub fn selected_in_list(&self) -> Option<crate::azure::sql::SqlResource> {
-        self.filtered_resources().get(self.cursor).copied().cloned()
+    pub fn selected_in_list(&self, config: &Config) -> Option<crate::azure::sql::SqlResource> {
+        self.filtered_resources(config)
+            .get(self.resources_nav.cursor)
+            .copied()
+            .cloned()
     }
 }
 
@@ -2433,7 +2400,7 @@ pub struct LogsCache {
     pub loading: bool,
     pub last_error: Option<String>,
     /// Cursor row inside the logs table (index into the cached lines).
-    /// Kept separate from `AppState::list_cursor` so navigating logs does not corrupt the resource selection in the List view.
+    /// Kept separate from `AppState::resources_nav.cursor` so navigating logs does not corrupt the resource selection in the List view.
     pub scroll: usize,
     /// Index of the first visible row — the viewport's top. Distinct from
     /// `scroll` (the cursor) so the cursor can move freely within the viewport
@@ -2648,28 +2615,22 @@ pub struct AppState {
 
     pub subscriptions: Vec<Subscription>,
     pub selected_subscription: Option<String>,
-    pub subscription_cursor: usize,
-    /// `/`-search box for the subscription picker. Mirrors `list_filter` +
-    /// `list_filter_active`: a subsequence match over each subscription's
-    /// display name and id (see [`AppState::filtered_subscription_list`]).
-    pub subscription_filter: Input,
-    pub subscription_filter_active: bool,
+    /// Cursor, scroll offset and narrowing of the subscription picker. Row 0
+    /// is the synthetic "All subscriptions"; the rest index
+    /// [`AppState::filtered_subscription_list`].
+    pub subscriptions_nav: ListNav,
     pub loading_subscriptions: bool,
 
     pub resources: Vec<Resource>,
-    pub list_cursor: usize,
-    /// Persisted viewport top for the resource list, reconciled each render by
-    /// [`crate::ui::views::edge_scroll`] so the window only moves when the
-    /// cursor pushes against an edge. `Cell` because render takes `&AppState`.
-    pub list_view_top: Cell<usize>,
+    /// Cursor, scroll offset and narrowing of the resource list. The cursor
+    /// also says which resource the drill-in views (Detail, Logs, …) are on —
+    /// see [`AppState::selected_resource`].
+    pub resources_nav: ListNav,
     /// How many resource rows the list body showed on the last render. Set by
     /// the list view (hence `Cell`) and read by the post-draw decoration sweep
     /// so per-row health / overview / image fetches go out only for rows the
     /// user can actually see — see [`AppState::visible_list_resources`].
     pub list_visible_rows: Cell<usize>,
-    pub list_filter: Input,
-    pub list_filter_active: bool,
-    pub favorites_only: bool,
     pub loading_resources: bool,
     /// When the resource list last finished loading. Drives the "updated Xs ago"
     /// indicator in the list title and the auto-refresh timer (see
@@ -2824,7 +2785,7 @@ pub struct FocusedInput<'a> {
 /// [`AppState::active_pager`] instead and get their search box from that.)
 macro_rules! text_inputs {
     ($s:ident, $visit:ident) => {
-        $visit!(_, $s.list_filter_active, $s.list_filter, Filter, cursor $s.list_cursor);
+        $visit!(_, $s.resources_nav.filter_active, $s.resources_nav.filter, Filter, cursor $s.resources_nav.cursor);
         $visit!(_, $s.logs.search_active, $s.logs.search_input, Filter, none);
         $visit!(_, $s.rows.search_active, $s.rows.search_input, Filter, none);
         $visit!(
@@ -2955,10 +2916,10 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::SqlResources,
-            $s.sql.filter_active,
-            $s.sql.filter,
+            $s.sql.resources_nav.filter_active,
+            $s.sql.resources_nav.filter,
             Filter,
-            cursor $s.sql.cursor
+            cursor $s.sql.resources_nav.cursor
         );
         $visit!(
             View::SqlAuditPrincipals,
@@ -3011,10 +2972,10 @@ macro_rules! text_inputs {
         );
         $visit!(
             View::Subscriptions,
-            $s.subscription_filter_active,
-            $s.subscription_filter,
+            $s.subscriptions_nav.filter_active,
+            $s.subscriptions_nav.filter,
             Filter,
-            cursor $s.subscription_cursor
+            cursor $s.subscriptions_nav.cursor
         );
         $visit!(
             View::ApimApis,
@@ -3142,17 +3103,11 @@ impl AppState {
             scope_generation: 0,
             subscriptions: Vec::new(),
             selected_subscription: config.last_subscription_id.clone(),
-            subscription_cursor: 0,
-            subscription_filter: Input::default(),
-            subscription_filter_active: false,
+            subscriptions_nav: ListNav::default(),
             loading_subscriptions: true,
             resources: Vec::new(),
-            list_cursor: 0,
-            list_view_top: Cell::new(0),
+            resources_nav: ListNav::default(),
             list_visible_rows: Cell::new(0),
-            list_filter: Input::default(),
-            list_filter_active: false,
-            favorites_only: false,
             loading_resources: false,
             resources_loaded_at: None,
             last_auto_refresh: None,
@@ -3295,7 +3250,9 @@ impl AppState {
     /// Resource currently under the cursor in the list view, after applying filter.
     pub fn selected_resource(&self) -> Option<&Resource> {
         // Lane 3/4 will likely want a filtered iterator helper; this naive impl is a placeholder.
-        self.filtered_resources().get(self.list_cursor).copied()
+        self.filtered_resources()
+            .get(self.resources_nav.cursor)
+            .copied()
     }
 
     /// Cached log lines for `resource_id` after applying `logs.source_filter`.
@@ -3353,28 +3310,26 @@ impl AppState {
             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
     }
 
-    /// Apply `list_filter` + `favorites_only` to `resources`.
+    /// Apply `resources_nav.filter` + `favorites_only` to `resources`.
     ///
     /// The filter is a case-insensitive subsequence match: typing `filedev`
     /// matches `rnd3-filemonitor-dev` because the characters appear in that
     /// order. This is more forgiving than substring matching and lets users
     /// pick out resources without remembering exact prefixes.
     pub fn filtered_resources(&self) -> Vec<&Resource> {
-        let needle = self.list_filter.value().to_lowercase();
-        self.resources
-            .iter()
-            .filter(|r| !self.favorites_only || self.config.is_favorite(&r.id))
-            .filter(|r| needle.is_empty() || is_subsequence(&needle, &r.name.to_lowercase()))
-            .collect()
+        self.resources_nav
+            .narrow(&self.resources, OWN_ID, &self.config, |r, needle| {
+                is_subsequence(needle, &r.name.to_lowercase())
+            })
     }
 
     /// The slice of [`AppState::filtered_resources`] the list body currently
-    /// shows: `list_view_top .. list_view_top + list_visible_rows`, both as
+    /// shows: `resources_nav.view_top .. resources_nav.view_top + list_visible_rows`, both as
     /// reconciled by the last render. Empty before the first render with rows
     /// (the sweep runs again after every draw, so nothing is lost).
     pub fn visible_list_resources(&self) -> Vec<&Resource> {
         let filtered = self.filtered_resources();
-        let top = self.list_view_top.get().min(filtered.len());
+        let top = self.resources_nav.view_top.get().min(filtered.len());
         let end = top
             .saturating_add(self.list_visible_rows.get())
             .min(filtered.len());
@@ -3419,8 +3374,8 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner()) = Some(visible);
     }
 
-    /// Re-anchor `list_cursor` after `resources` is replaced (e.g. by the 60s
-    /// autorefresh or a manual `r`). Because `list_cursor` indexes into
+    /// Re-anchor `resources_nav.cursor` after `resources` is replaced (e.g. by the 60s
+    /// autorefresh or a manual `r`). Because `resources_nav.cursor` indexes into
     /// [`Self::filtered_resources`] — not the full `resources` vec — both the
     /// restore and the clamp must happen in *filtered* index space. Clamping
     /// against the full list instead lets an active filter strand the cursor
@@ -3434,10 +3389,10 @@ impl AppState {
         let restored = anchor_id.and_then(|anchor| filtered.iter().position(|r| r.id == anchor));
         drop(filtered);
         if let Some(idx) = restored {
-            self.list_cursor = idx;
+            self.resources_nav.cursor = idx;
         }
-        if self.list_cursor >= filtered_len {
-            self.list_cursor = filtered_len.saturating_sub(1);
+        if self.resources_nav.cursor >= filtered_len {
+            self.resources_nav.cursor = filtered_len.saturating_sub(1);
         }
     }
 
@@ -3447,15 +3402,11 @@ impl AppState {
     /// list. Empty filter passes everything through. The synthetic "All
     /// subscriptions" row is not part of this list — the view prepends it.
     pub fn filtered_subscription_list(&self) -> Vec<&Subscription> {
-        let needle = self.subscription_filter.value().to_lowercase();
-        self.subscriptions
-            .iter()
-            .filter(|s| {
-                needle.is_empty()
-                    || is_subsequence(&needle, &s.display_name.to_lowercase())
-                    || is_subsequence(&needle, &s.id.to_lowercase())
+        self.subscriptions_nav
+            .narrow(&self.subscriptions, OWN_ID, &self.config, |s, needle| {
+                is_subsequence(needle, &s.display_name.to_lowercase())
+                    || is_subsequence(needle, &s.id.to_lowercase())
             })
-            .collect()
     }
 }
 

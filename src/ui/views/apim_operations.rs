@@ -10,17 +10,16 @@ use ratatui::Frame;
 
 use super::{edge_scroll, truncate_ellipsis};
 use crate::ui::events::Action;
+use crate::ui::list_nav::{Starrable, OWN_ID};
+use crate::ui::rows::{row_gutter, LIST_GUTTER};
 use crate::ui::state::{AppState, View};
 use crate::ui::theme::Theme;
 
 const FOOTER_HINT: &str =
-    "j/k move  Enter policy  / filter  y yank  o portal  Esc back  r refresh  ? help";
+    "j/k move  Enter policy  f fav  F favs-only  / filter  y yank  o portal  Esc back  r refresh  ? help";
 
 const METHOD_COL_WIDTH: usize = 7;
 const URL_COL_WIDTH: usize = 40;
-/// Two-cell selection-marker gutter on the left, matched by the header row.
-const MARKER_PAD: &str = "  ";
-
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let chunks = Layout::vertical([
         Constraint::Length(2),
@@ -66,40 +65,27 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     ]);
     frame.render_widget(header, chunks[0]);
 
-    let filter_value = state.apim.operations_nav.filter.value();
-    let filter_active = state.apim.operations_nav.filter_active;
+    let nav = &state.apim.operations_nav;
 
     // Title: total count, switching to `N of M` while a filter narrows the
     // list, plus a `/{filter}` chip. Mirrors the APIs view.
     let (total, filtered_len) = match api_id {
         Some(id) => (
             state.apim.operations.get(id).map(|v| v.len()),
-            state.apim.filtered_operations(id).len(),
+            state.apim.filtered_operations(id, &state.config).len(),
         ),
         None => (None, 0),
     };
-    let count_label = match total {
-        Some(t) if !filter_value.is_empty() => format!("· {filtered_len} of {t} "),
-        Some(t) => format!("· {t} "),
-        None => String::new(),
-    };
+    let count_label = nav.count_label(total, filtered_len);
     let mut title_spans: Vec<Span> = vec![
         Span::styled(" routes ", Style::default().fg(theme.fg)),
         Span::styled(count_label, Style::default().fg(theme.muted)),
     ];
-    super::push_filter_chip(&mut title_spans, filter_active, filter_value, theme);
+    nav.push_chips(&mut title_spans, theme);
     let inner = super::titled_block(frame, chunks[1], title_spans, theme);
 
     // Optional filter input row at the top of the inner area.
-    let (search_area, inner) = if filter_active {
-        let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
-        (Some(parts[0]), parts[1])
-    } else {
-        (None, inner)
-    };
-    if let Some(sa) = search_area {
-        super::filter_input_line(frame, sa, filter_value, theme);
-    }
+    let inner = nav.filter_box(frame, inner, theme);
 
     let Some(api_id) = api_id else {
         super::muted_line(frame, inner, "no API selected.", theme);
@@ -115,7 +101,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 
     let ops = state.apim.operations.get(api_id);
     let loading = state.apim.operations_pending.contains(api_id);
-    let filtered = state.apim.filtered_operations(api_id);
+    let filtered = state.apim.filtered_operations(api_id, &state.config);
     match ops {
         None if loading => {
             super::muted_line(frame, inner, "loading operations …", theme);
@@ -127,12 +113,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             super::muted_line(frame, inner, "no operations defined on this API.", theme);
         }
         Some(_) if filtered.is_empty() => {
-            super::muted_line(
-                frame,
-                inner,
-                "no operations match the current filter.",
-                theme,
-            );
+            super::muted_line(frame, inner, nav.empty_note("operations"), theme);
         }
         Some(_) => {
             let (gutter, inner) =
@@ -163,7 +144,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             // rest of the row. The `1` and `2` are the literal gaps in the row
             // format below.
             let name_width = (rows_area.width as usize)
-                .saturating_sub(MARKER_PAD.len() + METHOD_COL_WIDTH + 1 + URL_COL_WIDTH + 2);
+                .saturating_sub(LIST_GUTTER.len() + METHOD_COL_WIDTH + 1 + URL_COL_WIDTH + 2);
 
             let lines: Vec<Line> = filtered
                 .iter()
@@ -184,8 +165,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                         w = name_width
                     );
                     let method_color = color_for_method(&op.method, theme);
-                    let spans = vec![
-                        Span::raw(if selected { "▍ " } else { "  " }),
+                    let starred = state.config.is_favorite(&op.star_id(OWN_ID));
+                    let mut spans = row_gutter(selected, starred, theme).to_vec();
+                    spans.extend([
                         Span::styled(
                             method,
                             Style::default()
@@ -196,7 +178,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                         Span::styled(url, Style::default().fg(theme.fg)),
                         Span::raw("  "),
                         Span::styled(name, Style::default().fg(theme.muted)),
-                    ];
+                    ]);
                     if selected {
                         Line::from(spans).style(theme.selection())
                     } else {
@@ -220,13 +202,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
 }
 
 /// Column-header row, aligned to the same widths the data rows use (including
-/// the two-cell selection-marker gutter on the left).
+/// the cursor / star gutter on the left).
 fn column_header(theme: &Theme) -> Line<'static> {
     let style = Style::default()
         .fg(theme.muted)
         .add_modifier(Modifier::BOLD);
     let head = format!(
-        "{MARKER_PAD}{:<mw$} {:<uw$}  {}",
+        "{LIST_GUTTER}{:<mw$} {:<uw$}  {}",
         "method",
         "url",
         "name",
@@ -282,26 +264,23 @@ pub fn handle(action: Action, state: &mut AppState) -> bool {
     let Some(api_id) = state.apim.selected_api_id.clone() else {
         return false;
     };
-    // Navigation operates on the filtered slice so the cursor never points past
-    // the end of what's rendered. Mirrors `apim_apis::handle`.
-    let len = state.apim.filtered_operations(&api_id).len();
-
-    if let Some(consumed) = state.apim.operations_nav.filter_keys(action) {
+    let filtered = state.apim.filtered_operations(&api_id, &state.config);
+    let at = state.apim.operations_nav.at(&filtered, OWN_ID);
+    if let Some(consumed) = state
+        .apim
+        .operations_nav
+        .handle(action, at, &mut state.config)
+    {
         return consumed;
     }
 
     match action {
-        Action::StartSearch => {
-            state.apim.operations_nav.start_filter();
-            true
-        }
-        _ if super::move_cursor(action, &mut state.apim.operations_nav.cursor, len) => true,
         Action::OpenSelected => {
             // Resolve via the filtered slice so the cursor's row matches what
             // the user actually sees on screen.
             let op_id = state
                 .apim
-                .filtered_operations(&api_id)
+                .filtered_operations(&api_id, &state.config)
                 .get(state.apim.operations_nav.cursor)
                 .map(|op| op.id.clone());
             if let Some(op_id) = op_id {
@@ -466,7 +445,7 @@ mod tests {
             tui_input::Input::default().with_value("catalog".to_string());
         let names: Vec<&str> = state
             .apim
-            .filtered_operations("/svc/myapim/apis/echo")
+            .filtered_operations("/svc/myapim/apis/echo", &state.config)
             .iter()
             .map(|o| o.display_name.as_str())
             .collect();
@@ -476,7 +455,7 @@ mod tests {
             tui_input::Input::default().with_value("post".to_string());
         let names: Vec<&str> = state
             .apim
-            .filtered_operations("/svc/myapim/apis/echo")
+            .filtered_operations("/svc/myapim/apis/echo", &state.config)
             .iter()
             .map(|o| o.display_name.as_str())
             .collect();

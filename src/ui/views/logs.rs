@@ -1731,7 +1731,7 @@ mod tests {
     fn fixture(kind: ResourceKind) -> AppState {
         let mut s = AppState::new(Config::default());
         s.resources = vec![r(kind)];
-        s.list_cursor = 0;
+        s.resources_nav.cursor = 0;
         s.view = View::Logs;
         s
     }

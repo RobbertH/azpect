@@ -640,7 +640,7 @@ mod tests {
         state.subscriptions = vec![sub_fixture()];
         state.selected_subscription = Some(sub_fixture().id);
         state.resources = vec![function_app_fixture()];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::Detail;
         assert_eq!(
             breadcrumb(&state),
@@ -654,7 +654,7 @@ mod tests {
         state.subscriptions = vec![sub_fixture()];
         state.selected_subscription = Some(sub_fixture().id);
         state.resources = vec![function_app_fixture()];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::Logs;
         assert_eq!(
             breadcrumb(&state),
@@ -668,7 +668,7 @@ mod tests {
         state.subscriptions = vec![sub_fixture()];
         state.selected_subscription = Some(sub_fixture().id);
         state.resources = vec![function_app_fixture()];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::LogDetail;
         assert_eq!(
             breadcrumb(&state),
@@ -693,7 +693,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::AppGatewayBackends;
         assert_eq!(
             breadcrumb(&state),
@@ -718,7 +718,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::ApimApis;
         assert_eq!(
             breadcrumb(&state),
@@ -743,7 +743,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.apim.selected_api_id = Some(
             "/subscriptions/X/resourceGroups/rg/providers/Microsoft.ApiManagement/service/my-apim/apis/my-api".into(),
         );
@@ -771,7 +771,7 @@ mod tests {
             modified_at: None,
             meta: Default::default(),
         }];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.apim.selected_api_id = Some(
             "/subscriptions/X/resourceGroups/rg/providers/Microsoft.ApiManagement/service/my-apim/apis/my-api".into(),
         );
@@ -939,7 +939,7 @@ mod tests {
         state.subscriptions = vec![sub_fixture()];
         state.selected_subscription = Some(sub_fixture().id);
         state.resources = vec![function_app_fixture()];
-        state.list_cursor = 0;
+        state.resources_nav.cursor = 0;
         state.view = View::Logs;
 
         let theme = Theme::catppuccin_mocha();
