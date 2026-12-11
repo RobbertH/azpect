@@ -713,9 +713,11 @@ pub async fn measure_container(
 /// Decision rule for the body:
 ///   - Textual MIME (`text/*`, `application/json`, `application/xml`,
 ///     `application/javascript`) → fetch up to `max_bytes`, decode UTF-8 lossy.
-///   - Unknown MIME (`None`) but `content_length ≤ 64 KB` → same.
-///   - Otherwise → return a textual `Binary { reason }` marker without
-///     touching the body.
+///   - Never-text MIME (`image/*`, `video/*`, `audio/*`, `font/*`) → return a
+///     `Binary { reason }` marker without touching the body.
+///   - Anything else (missing, `application/octet-stream`, the
+///     `application/vnd.ms-excel` a CSV upload often gets, …) → fetch the same
+///     head and show it if the bytes themselves look like text.
 pub async fn preview_blob(
     auth: &AzureAuth,
     account_name: &str,
@@ -743,38 +745,59 @@ pub async fn preview_blob(
 
     let metadata = parse_blob_metadata(&headers);
 
-    if should_preview_as_text(metadata.content_type.as_deref(), metadata.content_length) {
-        let end = max_bytes.saturating_sub(1);
-        let range = format!("bytes=0-{end}");
-        let bytes = client
-            .get_bytes_range(&url, &range)
-            .await
-            .map_err(|e| classify_data_plane_error(account_name, e))?;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.len() as u64 > max_bytes {
-            // String::from_utf8_lossy can occasionally produce a longer string
-            // (replacement chars are 3 bytes each); honour the caller's cap.
-            let mut end = max_bytes as usize;
-            while !text.is_char_boundary(end) && end > 0 {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
-        Ok(BlobPreview {
-            metadata,
-            body: BlobPreviewBody::Text(text),
-        })
-    } else {
+    let binary = |metadata: BlobMetadata| {
         let reason = format!(
             "binary content ({}, {})",
             metadata.content_type.as_deref().unwrap_or("unknown type"),
             human_bytes(metadata.content_length),
         );
-        Ok(BlobPreview {
+        BlobPreview {
             metadata,
             body: BlobPreviewBody::Binary { reason },
-        })
+        }
+    };
+
+    let kind = classify_content_type(metadata.content_type.as_deref());
+    if kind == ContentKind::Binary {
+        return Ok(binary(metadata));
     }
+    if metadata.content_length == 0 {
+        // A ranged GET on an empty blob answers 416; nothing to fetch anyway.
+        return Ok(BlobPreview {
+            metadata,
+            body: BlobPreviewBody::Text(String::new()),
+        });
+    }
+
+    let end = max_bytes.saturating_sub(1);
+    let range = format!("bytes=0-{end}");
+    let bytes = client
+        .get_bytes_range(&url, &range)
+        .await
+        .map_err(|e| classify_data_plane_error(account_name, e))?;
+    let truncated = metadata.content_length > bytes.len() as u64;
+    let mut text = match kind {
+        ContentKind::Text => String::from_utf8_lossy(&bytes).into_owned(),
+        // Content type says nothing useful (`application/octet-stream`,
+        // `application/vnd.ms-excel` for an uploaded CSV, …): trust the bytes.
+        _ => match sniff_text(&bytes, truncated) {
+            Some(text) => text,
+            None => return Ok(binary(metadata)),
+        },
+    };
+    if text.len() as u64 > max_bytes {
+        // Lossy decoding can produce a longer string (replacement chars are
+        // 3 bytes each); honour the caller's cap.
+        let mut end = max_bytes as usize;
+        while !text.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Ok(BlobPreview {
+        metadata,
+        body: BlobPreviewBody::Text(text),
+    })
 }
 
 /// List the queues under `account` with their approximate message counts.
@@ -1292,22 +1315,76 @@ fn parse_http_date(s: &str) -> Option<DateTime<Utc>> {
         .or_else(|| parse_rfc3339(s))
 }
 
-fn should_preview_as_text(content_type: Option<&str>, content_length: u64) -> bool {
+/// What a blob's declared content type tells us about previewing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentKind {
+    /// Declared textual: preview without second-guessing.
+    Text,
+    /// Declared as a media type that is never text: don't fetch the body.
+    Binary,
+    /// Missing or generic: fetch the head of the blob and [`sniff_text`] it.
+    Unknown,
+}
+
+fn classify_content_type(content_type: Option<&str>) -> ContentKind {
     const TEXT_PREFIXES: &[&str] = &[
         "text/",
         "application/json",
         "application/xml",
         "application/javascript",
     ];
-    match content_type {
-        Some(ct) => {
-            let lower = ct.to_ascii_lowercase();
-            TEXT_PREFIXES.iter().any(|p| lower.starts_with(p))
-        }
-        // Unknown MIME — only attempt a preview for "small" blobs to avoid
-        // pulling megabytes of opaque bytes off the wire.
-        None => content_length <= 64 * 1024,
+    const BINARY_PREFIXES: &[&str] = &["image/", "video/", "audio/", "font/"];
+    let Some(ct) = content_type else {
+        return ContentKind::Unknown;
+    };
+    let lower = ct.to_ascii_lowercase();
+    if TEXT_PREFIXES.iter().any(|p| lower.starts_with(p)) || lower == "image/svg+xml" {
+        ContentKind::Text
+    } else if BINARY_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        ContentKind::Binary
+    } else {
+        ContentKind::Unknown
     }
+}
+
+/// Decode `bytes` if they look like text, `None` if they look binary.
+/// Accepts UTF-16 with a BOM (Excel's "Unicode text" export) and UTF-8
+/// without NULs or other stray control bytes. `truncated` means `bytes` is
+/// only the head of the blob, so a multi-byte char cut off at the very end is
+/// tolerated.
+fn sniff_text(bytes: &[u8], truncated: bool) -> Option<String> {
+    if let Some(le) = match bytes {
+        [0xFF, 0xFE, ..] => Some(true),
+        [0xFE, 0xFF, ..] => Some(false),
+        _ => None,
+    } {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        // `error_len() == None` = input ended mid-character.
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let is_binary_control = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\x0C');
+    if valid.chars().any(is_binary_control) {
+        return None;
+    }
+    Some(valid.trim_start_matches('\u{FEFF}').to_string())
 }
 
 pub(crate) fn human_bytes(n: u64) -> String {
@@ -1645,24 +1722,55 @@ mod tests {
     }
 
     #[test]
-    fn text_preview_decision_matrix() {
-        // Explicit textual MIME types.
-        assert!(should_preview_as_text(Some("text/plain"), 5_000_000));
-        assert!(should_preview_as_text(
-            Some("application/json; charset=utf-8"),
-            5_000_000
-        ));
-        assert!(should_preview_as_text(Some("application/xml"), 1));
-        assert!(should_preview_as_text(Some("application/javascript"), 1));
+    fn content_type_classification() {
+        use ContentKind::*;
+        assert_eq!(classify_content_type(Some("text/csv")), Text);
+        assert_eq!(
+            classify_content_type(Some("Application/JSON; charset=utf-8")),
+            Text
+        );
+        assert_eq!(classify_content_type(Some("image/svg+xml")), Text);
+        assert_eq!(classify_content_type(Some("image/png")), Binary);
+        assert_eq!(classify_content_type(Some("video/mp4")), Binary);
+        // Generic / misleading types are decided by the bytes instead.
+        assert_eq!(
+            classify_content_type(Some("application/octet-stream")),
+            Unknown
+        );
+        assert_eq!(
+            classify_content_type(Some("application/vnd.ms-excel")),
+            Unknown
+        );
+        assert_eq!(classify_content_type(None), Unknown);
+    }
 
-        // Binary MIMEs never previewed as text.
-        assert!(!should_preview_as_text(Some("image/png"), 1));
-        assert!(!should_preview_as_text(Some("application/octet-stream"), 1));
+    #[test]
+    fn sniff_text_accepts_text_and_rejects_binary() {
+        assert_eq!(
+            sniff_text(b"id,name\r\n1,caf\xc3\xa9\n", false).as_deref(),
+            Some("id,name\r\n1,caf\u{e9}\n")
+        );
+        // UTF-8 BOM is dropped.
+        assert_eq!(
+            sniff_text(b"\xef\xbb\xbfa,b", false).as_deref(),
+            Some("a,b")
+        );
+        // UTF-16 LE with BOM (Excel "Unicode text").
+        assert_eq!(
+            sniff_text(b"\xff\xfea\x00,\x00b\x00", false).as_deref(),
+            Some("a,b")
+        );
+        // NULs, control bytes and invalid UTF-8 mean binary.
+        assert_eq!(sniff_text(b"PK\x03\x04\x00\x00", false), None);
+        assert_eq!(sniff_text(b"\x89PNG\r\n\x1a\n", false), None);
+        assert_eq!(sniff_text(b"abc\xff\xfedef", false), None);
+    }
 
-        // Unknown MIME — small files yes, large files no.
-        assert!(should_preview_as_text(None, 1024));
-        assert!(should_preview_as_text(None, 64 * 1024));
-        assert!(!should_preview_as_text(None, 64 * 1024 + 1));
+    #[test]
+    fn sniff_text_tolerates_a_char_cut_by_the_range_end() {
+        // "é" is C3 A9; the ranged GET stopped after C3.
+        assert_eq!(sniff_text(b"caf\xc3", true).as_deref(), Some("caf"));
+        assert_eq!(sniff_text(b"caf\xc3", false), None);
     }
 
     #[test]
