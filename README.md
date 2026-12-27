@@ -49,6 +49,12 @@ contain anything that your apps write to their logs.
 Errors go to stderr with a non-zero exit code. Add `--demo` to try the commands
 without a login.
 
+### Skill for AI agents
+
+[`skills/azpect/SKILL.md`](skills/azpect/SKILL.md) teaches an agent when and how
+to use these commands. Copy the `skills/azpect` folder, or ask your agent to
+copy it in your preferred skills folder.
+
 ## Demo mode
 
 ```sh
