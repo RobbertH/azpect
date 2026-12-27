@@ -3520,7 +3520,7 @@ fn yank_from_logs(state: &AppState) -> Option<String> {
     // Error banner is showing iff there's an error AND no rows to display.
     if empty {
         if let Some(err) = state.logs.last_error.as_deref() {
-            return Some(crate::ui::views::logs::friendly_log_error(err));
+            return Some(crate::error::friendly_azure_error(err));
         }
     }
     // The cursor indexes the source-filtered view, same as the table render.
@@ -6586,7 +6586,8 @@ fn spawn_load_health(
                 // when active revisions are ActivationFailed/Unhealthy. The
                 // revisions endpoint gives us both the authoritative availability
                 // signal and the display metadata (active revision name, image,
-                // replicas), so one fetch feeds two events.
+                // replicas), so one fetch feeds two events. `health::check` picks
+                // the same source for the CLI -> keep the two in step.
                 match kind {
                     ResourceKind::ContainerApp => {
                         match crate::azure::container_app_revisions::fetch(&auth, &resource_id)

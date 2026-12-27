@@ -233,7 +233,7 @@ pub const KQL_CONTAINER_APP_ERRORS_FILTER: &str = r#"
 /// diagnostic settings forwarding to a workspace. Wrapped in a single-operand
 /// `union isfuzzy=true` so that a service with NO diagnostic settings (the
 /// table doesn't exist in the workspace) fails with SEM0529 rather than a bare
-/// "failed to resolve table" — [`crate::ui::views::logs::friendly_log_error`]
+/// "failed to resolve table" — [`crate::error::friendly_azure_error`]
 /// folds SEM0529 into the actionable "configure diagnostic settings" hint.
 pub const KQL_APIM: &str = r#"
 union isfuzzy=true ApiManagementGatewayLogs
