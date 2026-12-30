@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -5,7 +6,11 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "azpect", version, about = "Azure API observability TUI")]
+#[command(
+    name = "azpect",
+    version,
+    about = "Azure API observability TUI. Runs the TUI when no command is given."
+)]
 struct Cli {
     /// Browse a built-in mock tenant (fictional data, zero Azure calls).
     /// No login required; nothing is read from or written to your account.
@@ -21,6 +26,8 @@ struct Cli {
 enum Command {
     /// Print resolved auth + listed subscriptions, then exit. Useful for diagnosing credential setup.
     DebugAuth,
+    #[command(flatten)]
+    Query(azpect::cli::Query),
 }
 
 /// Install the global tracing subscriber. `tui` selects the writer: the TUI
@@ -60,7 +67,7 @@ fn main() -> Result<()> {
     // `tracing` line would paint raw text *outside* ratatui's cell buffer, where
     // it never gets cleared (it survives resize/scroll/refresh, looking like
     // "random characters" on the rendered frame). So the TUI logs to a file; the
-    // one-shot `debug-auth` subcommand has no TUI and keeps stderr.
+    // one-shot subcommands have no TUI and keep stderr.
     init_tracing(cli.command.is_none());
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -73,7 +80,6 @@ fn main() -> Result<()> {
         } else {
             azpect::azure::auth::AzureAuth::new().await?
         };
-        let cfg = azpect::config::load()?;
 
         match cli.command {
             Some(Command::DebugAuth) => {
@@ -87,7 +93,16 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             }
-            None => azpect::ui::app::run(auth, cfg).await,
+            Some(Command::Query(query)) => {
+                let text = azpect::cli::run(&auth, query).await?;
+                // `println!` panics when the reader closes the pipe early, and `azpect logs ... | head` does that
+                match std::io::stdout().write_all(text.as_bytes()) {
+                    Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                    _ => Ok(()),
+                }
+            }
+            // Only the TUI needs the config. `load` moves a corrupt file aside, so the read-only commands must not call it.
+            None => azpect::ui::app::run(auth, azpect::config::load()?).await,
         }
     })
 }

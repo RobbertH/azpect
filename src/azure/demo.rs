@@ -2895,11 +2895,10 @@ pub fn sb_subscriptions(
 
 /// One page of synthesized logs for a resource. Mirrors `logs::fetch`:
 /// `errors_only` filters to Warn/Error, `hide_health` drops health-probe
-/// request lines (the demo-mode mirror of the KQL hide-health filter), an
-/// `older_than` cursor returns an empty terminal page (`has_more: false`),
-/// and Function App / Container App / APIM each get their native log shape
-/// (the APIM lines look exactly like parsed `ApiManagementGatewayLogs`
-/// request rows).
+/// request lines (the demo-mode mirror of the KQL hide-health filter),
+/// `older_than` keeps only the rows before the cursor, and Function App /
+/// Container App / APIM each get their native log shape (the APIM lines look
+/// exactly like parsed `ApiManagementGatewayLogs` request rows).
 pub fn logs(
     resource: &Resource,
     range: TimeRange,
@@ -2909,13 +2908,6 @@ pub fn logs(
     older_than: Option<DateTime<Utc>>,
     around: Option<DateTime<Utc>>,
 ) -> LogsPage {
-    if older_than.is_some() {
-        return LogsPage {
-            lines: Vec::new(),
-            has_more: false,
-            workspace_arm_id: None,
-        };
-    }
     let mut lines = match resource.kind {
         ResourceKind::FunctionApp => function_app_log_lines(range),
         ResourceKind::WebApp => web_app_log_lines(range),
@@ -2930,6 +2922,9 @@ pub fn logs(
         lines.retain(|l| (l.ts - ts).num_seconds().abs() <= half.num_seconds());
     } else if errors_only {
         lines.retain(|l| matches!(l.level, LogLevel::Warn | LogLevel::Error));
+    }
+    if let Some(cursor) = older_than {
+        lines.retain(|l| l.ts < cursor);
     }
     // Like the real KQL filter, hide-health composes with both branches above.
     if hide_health {
@@ -3567,14 +3562,14 @@ mod tests {
             .iter()
             .all(|l| matches!(l.level, LogLevel::Warn | LogLevel::Error)));
 
-        // Pagination cursor terminates immediately.
+        // One page holds the whole window, so nothing is older than its last row.
         let older = logs(
             apim,
             TimeRange::Hour,
             false,
             false,
             None,
-            Some(Utc::now()),
+            page.lines.last().map(|l| l.ts),
             None,
         );
         assert!(older.lines.is_empty());

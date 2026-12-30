@@ -7,10 +7,15 @@
 //! cases (a 4xx storm should still surface as `Degraded` even if the platform
 //! is happy with us).
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::azure::metrics::{MetricKind, MetricSeries};
-use crate::azure::resource_health::AvailabilityState;
+use crate::azure::auth::AzureAuth;
+use crate::azure::container_app_revisions::{self, ActiveRevisionMeta, RevisionInfo};
+use crate::azure::demo;
+use crate::azure::metrics::{self, MetricKind, MetricSeries};
+use crate::azure::resource_health::{self, AvailabilityState, ResourceAvailability};
+use crate::azure::resources::{Resource, ResourceKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum HealthStatus {
@@ -41,19 +46,115 @@ impl HealthStatus {
 
 /// Sustained ratio over the *whole* 24h window: an app that's quietly erroring
 /// 1–5% of the time is degraded; >5% is critical.
-const SUSTAINED_DEGRADED: f64 = 0.01;
-const SUSTAINED_CRITICAL: f64 = 0.05;
+pub const SUSTAINED_DEGRADED: f64 = 0.01;
+pub const SUSTAINED_CRITICAL: f64 = 0.05;
 
 /// Per-bin spike ratio. A single 15-minute bin that's >10% errors is a spike
 /// worth surfacing even if the daily average looks fine; >30% is critical. The
 /// daily average can hide a sharp outage — the spike check catches it.
-const SPIKE_DEGRADED: f64 = 0.10;
-const SPIKE_CRITICAL: f64 = 0.30;
+pub const SPIKE_DEGRADED: f64 = 0.10;
+pub const SPIKE_CRITICAL: f64 = 0.30;
 
 /// Ignore bins with fewer requests than this when looking for spikes, so a
 /// "2 errors out of 3 requests" blip in a near-idle bin doesn't read as a 66%
 /// spike. Tuned for the 15-minute bins of the fixed 24h health window.
 const SPIKE_MIN_REQUESTS: f64 = 20.0;
+
+/// The health of one resource, with the signals that [`derive`] used. A signal that we could not load holds its error
+/// message, so that the caller can tell "no problem" from "no permission".
+#[derive(Clone, Debug)]
+pub struct HealthReport {
+    pub status: HealthStatus,
+    pub availability: Result<ResourceAvailability, String>,
+    /// Errors + Traffic over `metrics::HEALTH_RANGE`. When only one of the two fails to load, that series is missing
+    /// and there is no error message, see `metrics::fetch_health`.
+    pub metrics: Result<Vec<MetricSeries>, String>,
+}
+
+/// The platform's availability signal for one resource, from whichever
+/// endpoint is authoritative for its kind.
+#[derive(Clone, Debug)]
+pub struct AvailabilitySignal {
+    pub availability: ResourceAvailability,
+    /// `Some` only when the signal came from a Container App's revisions: the
+    /// display metadata of its active revision, from the same response (itself
+    /// `None` when no revision is active). `None` for every other kind.
+    pub revision_meta: Option<Option<ActiveRevisionMeta>>,
+}
+
+impl AvailabilitySignal {
+    /// The signal for a resource of the mock tenant. Mirrors the choice of
+    /// source in [`fetch_availability`].
+    pub fn demo(resource_id: &str, kind: ResourceKind) -> Self {
+        match kind {
+            ResourceKind::ContainerApp => demo::revision_info(resource_id).into(),
+            _ => demo::availability(resource_id).into(),
+        }
+    }
+}
+
+impl From<RevisionInfo> for AvailabilitySignal {
+    fn from(info: RevisionInfo) -> Self {
+        Self {
+            availability: info.availability,
+            revision_meta: Some(info.active_revision),
+        }
+    }
+}
+
+impl From<ResourceAvailability> for AvailabilitySignal {
+    fn from(availability: ResourceAvailability) -> Self {
+        Self {
+            availability,
+            revision_meta: None,
+        }
+    }
+}
+
+/// Fetch the availability signal for one resource. The single place that
+/// decides where it comes from, shared by the TUI badge and `azpect health`.
+///
+/// Container Apps don't expose meaningful state via the generic
+/// Microsoft.ResourceHealth endpoint — it returns `Unknown` even when active
+/// revisions are ActivationFailed/Unhealthy. Their revisions endpoint gives
+/// both the authoritative availability and the display metadata of the active
+/// revision, so one fetch yields both.
+pub async fn fetch_availability(
+    auth: &AzureAuth,
+    resource_id: &str,
+    kind: ResourceKind,
+) -> anyhow::Result<AvailabilitySignal> {
+    if auth.is_demo() {
+        return Ok(AvailabilitySignal::demo(resource_id, kind));
+    }
+    Ok(match kind {
+        ResourceKind::ContainerApp => container_app_revisions::fetch(auth, resource_id)
+            .await?
+            .into(),
+        _ => resource_health::fetch(auth, resource_id).await?.into(),
+    })
+}
+
+/// Loads the health signals of one resource and derives its status. Uses the
+/// same two fetches as the TUI's `spawn_load_health`, which only differs in
+/// delivering each signal as its own event.
+pub async fn check(auth: &AzureAuth, resource: &Resource) -> HealthReport {
+    let (availability, metrics) = tokio::join!(
+        fetch_availability(auth, &resource.id, resource.kind),
+        metrics::fetch_health(auth, &resource.id, resource.kind),
+    );
+    let availability = availability.map(|signal| signal.availability);
+    let status = derive(
+        metrics.as_deref().unwrap_or_default(),
+        resource.state.as_deref(),
+        availability.as_ref().ok().map(|a| a.state),
+    );
+    HealthReport {
+        status,
+        availability: availability.map_err(|e| format!("{e:#}")),
+        metrics: metrics.map_err(|e| format!("{e:#}")),
+    }
+}
 
 /// Outcome of the errors-vs-traffic heuristic over the whole window. Lets
 /// `derive` combine the platform-reported availability with traffic-based
@@ -132,52 +233,80 @@ pub fn derive(
 /// Classify the Errors-vs-Traffic series over the whole window: the worst of the
 /// sustained (windowed) ratio and any single-bin spike.
 fn metric_verdict(metrics: &[MetricSeries]) -> MetricVerdict {
-    let (errors, traffic) = match (
-        find(metrics, MetricKind::Errors),
-        find(metrics, MetricKind::Traffic),
-    ) {
-        (Some(e), Some(t)) => (e, t),
-        _ => return MetricVerdict::NoData,
-    };
-
-    if errors.points.is_empty() && traffic.points.is_empty() {
+    let Some(window) = window_errors(metrics) else {
         return MetricVerdict::NoData;
-    }
-
-    let traffic_sum: f64 = traffic.points.iter().map(|p| p.value).sum();
-    if traffic_sum <= 0.0 {
+    };
+    if window.requests <= 0.0 {
         return MetricVerdict::NoTraffic;
     }
-    let errors_sum: f64 = errors.points.iter().map(|p| p.value).sum();
 
-    let sustained = ratio_status(
-        errors_sum / traffic_sum,
-        SUSTAINED_DEGRADED,
-        SUSTAINED_CRITICAL,
-    );
-    let spike = worst_bin_status(errors, traffic);
+    let sustained = ratio_status(window.ratio(), SUSTAINED_DEGRADED, SUSTAINED_CRITICAL);
+    let spike = worst_bin(metrics).map_or(HealthStatus::Healthy, |b| {
+        ratio_status(b.ratio(), SPIKE_DEGRADED, SPIKE_CRITICAL)
+    });
     MetricVerdict::Traffic(worse(sustained, spike))
 }
 
-/// Worst per-bin error ratio across the window, ignoring near-idle bins so a
-/// tiny-denominator blip doesn't masquerade as a spike. Bins are paired by
-/// timestamp (the two series share the same query window/grain, but pairing by
-/// `ts` is robust to any misalignment).
-fn worst_bin_status(errors: &MetricSeries, traffic: &MetricSeries) -> HealthStatus {
+/// How many of the requests in a period failed with a 5xx.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ErrorCount {
+    /// Start of the period.
+    pub ts: DateTime<Utc>,
+    pub errors_5xx: f64,
+    pub requests: f64,
+}
+
+impl ErrorCount {
+    /// 0.0 when there are no requests.
+    pub fn ratio(&self) -> f64 {
+        if self.requests > 0.0 {
+            self.errors_5xx / self.requests
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Errors and requests over the whole health window. `None` when a series is missing or both are empty: then the
+/// error count is unknown, which is not the same as zero.
+pub fn window_errors(metrics: &[MetricSeries]) -> Option<ErrorCount> {
+    let errors = find(metrics, MetricKind::Errors)?;
+    let traffic = find(metrics, MetricKind::Traffic)?;
+    let ts = traffic
+        .points
+        .iter()
+        .chain(&errors.points)
+        .map(|p| p.ts)
+        .min()?;
+    // The sum of an empty f64 iterator is -0.0, so we add 0.0 to never print "-0"
+    Some(ErrorCount {
+        ts,
+        errors_5xx: errors.sum() + 0.0,
+        requests: traffic.sum() + 0.0,
+    })
+}
+
+/// The bin with the highest error ratio, or `None` when no bin has errors.
+/// Near-idle bins are ignored so a tiny-denominator blip doesn't masquerade as
+/// a spike. Bins are paired by timestamp (the two series share the same query
+/// window/grain, but pairing by `ts` is robust to any misalignment).
+pub fn worst_bin(metrics: &[MetricSeries]) -> Option<ErrorCount> {
+    let errors = find(metrics, MetricKind::Errors)?;
+    let traffic = find(metrics, MetricKind::Traffic)?;
     let errors_at: std::collections::HashMap<_, f64> =
         errors.points.iter().map(|p| (p.ts, p.value)).collect();
-    let mut worst = HealthStatus::Healthy;
-    for t in &traffic.points {
-        if t.value < SPIKE_MIN_REQUESTS {
-            continue;
-        }
-        let e = errors_at.get(&t.ts).copied().unwrap_or(0.0);
-        worst = worse(
-            worst,
-            ratio_status(e / t.value, SPIKE_DEGRADED, SPIKE_CRITICAL),
-        );
-    }
-    worst
+    traffic
+        .points
+        .iter()
+        .filter(|t| t.value >= SPIKE_MIN_REQUESTS)
+        .filter_map(|t| {
+            Some(ErrorCount {
+                ts: t.ts,
+                errors_5xx: *errors_at.get(&t.ts).filter(|e| **e > 0.0)?,
+                requests: t.value,
+            })
+        })
+        .max_by(|a, b| a.ratio().total_cmp(&b.ratio()))
 }
 
 /// Map an error ratio to a badge given the degraded/critical thresholds.
@@ -505,5 +634,66 @@ mod tests {
             derive(&metrics, Some("Running"), Some(AvailabilityState::Degraded)),
             HealthStatus::Critical
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_availability_carries_revision_meta_only_for_container_apps() {
+        let auth = AzureAuth::demo();
+        let app = fetch_availability(&auth, "/r/ca-checkout-api", ResourceKind::ContainerApp)
+            .await
+            .unwrap();
+        assert!(matches!(app.revision_meta, Some(Some(_))));
+
+        let func = fetch_availability(&auth, "/r/func-webhook-relay", ResourceKind::FunctionApp)
+            .await
+            .unwrap();
+        assert_eq!(func.availability.state, AvailabilityState::Degraded);
+        assert!(func.revision_meta.is_none());
+    }
+
+    #[tokio::test]
+    async fn check_reads_both_signals_in_demo_mode() {
+        let resource = Resource {
+            id: "/r/func-webhook-relay".to_string(),
+            name: "func-webhook-relay".to_string(),
+            kind: ResourceKind::FunctionApp,
+            location: String::new(),
+            resource_group: String::new(),
+            subscription_id: String::new(),
+            state: Some("Running".to_string()),
+            created_at: None,
+            modified_at: None,
+            meta: Default::default(),
+        };
+        let report = check(&AzureAuth::demo(), &resource).await;
+        assert_eq!(
+            report.availability.unwrap().state,
+            AvailabilityState::Degraded
+        );
+        assert!(window_errors(&report.metrics.unwrap()).is_some());
+        assert_ne!(report.status, HealthStatus::Healthy);
+    }
+
+    #[test]
+    fn window_errors_is_unknown_when_a_series_is_missing() {
+        assert_eq!(
+            window_errors(&[series(MetricKind::Traffic, &[100.0])]),
+            None
+        );
+        assert_eq!(window_errors(&aligned(&[], &[])), None);
+    }
+
+    #[test]
+    fn window_errors_is_zero_when_there_are_requests_but_no_error_points() {
+        let window = window_errors(&aligned(&[], &[100.0, 200.0])).unwrap();
+        assert_eq!(window.requests, 100.0 + 200.0);
+        assert_eq!(format!("{}", window.errors_5xx), "0");
+    }
+
+    #[test]
+    fn worst_bin_picks_the_highest_ratio_and_ignores_near_idle_bins() {
+        let bin = worst_bin(&aligned(&[2.0, 10.0, 20.0], &[2.0, 100.0, 1000.0])).unwrap();
+        assert_eq!((bin.errors_5xx, bin.requests), (10.0, 100.0));
+        assert_eq!(worst_bin(&aligned(&[0.0], &[100.0])), None);
     }
 }
