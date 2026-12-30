@@ -328,6 +328,9 @@ pub async fn fetch_health(
     resource_id: &str,
     kind: ResourceKind,
 ) -> anyhow::Result<Vec<MetricSeries>> {
+    if auth.is_demo() {
+        return Ok(crate::azure::demo::health_metrics(resource_id, kind));
+    }
     let result = fetch_core(
         auth,
         resource_id,

@@ -6537,26 +6537,15 @@ fn spawn_load_health(
     tx: UnboundedSender<AppEvent>,
     priority: bool,
 ) {
-    use crate::azure::resources::ResourceKind;
+    use crate::azure::health::{self, AvailabilitySignal};
     if auth.is_demo() {
         // Mirror the real fan-out: availability (+ revision meta for Container
         // Apps) and the fixed-24h health metrics, all from the mock tenant.
-        if kind == ResourceKind::ContainerApp {
-            let info = crate::azure::demo::revision_info(&resource_id);
-            let _ = tx.send(AppEvent::HealthLoaded {
-                resource_id: resource_id.clone(),
-                result: Ok(info.availability),
-            });
-            let _ = tx.send(AppEvent::ContainerAppRevisionMetaLoaded {
-                resource_id: resource_id.clone(),
-                result: Ok(info.active_revision),
-            });
-        } else {
-            let _ = tx.send(AppEvent::HealthLoaded {
-                resource_id: resource_id.clone(),
-                result: Ok(crate::azure::demo::availability(&resource_id)),
-            });
-        }
+        send_availability(
+            &tx,
+            &resource_id,
+            Ok(AvailabilitySignal::demo(&resource_id, kind)),
+        );
         let _ = tx.send(AppEvent::HealthMetricsLoaded {
             resource_id: resource_id.clone(),
             result: Ok(crate::azure::demo::health_metrics(&resource_id, kind)),
@@ -6575,66 +6564,51 @@ fn spawn_load_health(
         // Two independent signals feed the health badge, fetched concurrently:
         //   1. availability — the platform's up/degraded/down state
         //   2. health metrics — a fixed-24h Errors+Traffic window (range-agnostic)
-        // `derive` combines them pessimistically (worst-of).
-        let availability = {
-            let auth = auth.clone();
-            let resource_id = resource_id.clone();
-            let tx = tx.clone();
-            async move {
-                // Container Apps don't expose meaningful state via the generic
-                // Microsoft.ResourceHealth endpoint — it returns `Unknown` even
-                // when active revisions are ActivationFailed/Unhealthy. The
-                // revisions endpoint gives us both the authoritative availability
-                // signal and the display metadata (active revision name, image,
-                // replicas), so one fetch feeds two events. `health::check` picks
-                // the same source for the CLI -> keep the two in step.
-                match kind {
-                    ResourceKind::ContainerApp => {
-                        match crate::azure::container_app_revisions::fetch(&auth, &resource_id)
-                            .await
-                        {
-                            Ok(info) => {
-                                let _ = tx.send(AppEvent::HealthLoaded {
-                                    resource_id: resource_id.clone(),
-                                    result: Ok(info.availability),
-                                });
-                                let _ = tx.send(AppEvent::ContainerAppRevisionMetaLoaded {
-                                    resource_id,
-                                    result: Ok(info.active_revision),
-                                });
-                            }
-                            Err(e) => {
-                                let msg = format!("{e:#}");
-                                let _ = tx.send(AppEvent::HealthLoaded {
-                                    resource_id,
-                                    result: Err(msg),
-                                });
-                            }
-                        }
-                    }
-                    _ => {
-                        let result = crate::azure::resource_health::fetch(&auth, &resource_id)
-                            .await
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(AppEvent::HealthLoaded {
-                            resource_id,
-                            result,
-                        });
-                    }
-                }
-            }
+        // `derive` combines them pessimistically (worst-of). Which endpoint is
+        // authoritative for a kind is `health::fetch_availability`'s call, so
+        // the badge here and `azpect health` can't drift apart.
+        let availability = async {
+            let result = health::fetch_availability(&auth, &resource_id, kind)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            send_availability(&tx, &resource_id, result);
         };
-        let metrics = async move {
+        let metrics = async {
             let result = crate::azure::metrics::fetch_health(&auth, &resource_id, kind)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AppEvent::HealthMetricsLoaded {
-                resource_id,
+                resource_id: resource_id.clone(),
                 result,
             });
         };
         tokio::join!(availability, metrics);
     });
+}
+
+/// Deliver one availability signal as events: always `HealthLoaded`, plus
+/// `ContainerAppRevisionMetaLoaded` when the signal carries revision metadata
+/// (Container Apps — both come from the same revisions response). A failed
+/// fetch only reports `HealthLoaded`, leaving the revision meta untouched.
+fn send_availability(
+    tx: &UnboundedSender<AppEvent>,
+    resource_id: &str,
+    result: Result<crate::azure::health::AvailabilitySignal, String>,
+) {
+    let (availability, revision_meta) = match result {
+        Ok(signal) => (Ok(signal.availability), signal.revision_meta),
+        Err(e) => (Err(e), None),
+    };
+    let _ = tx.send(AppEvent::HealthLoaded {
+        resource_id: resource_id.to_string(),
+        result: availability,
+    });
+    if let Some(meta) = revision_meta {
+        let _ = tx.send(AppEvent::ContainerAppRevisionMetaLoaded {
+            resource_id: resource_id.to_string(),
+            result: Ok(meta),
+        });
+    }
 }
 
 fn spawn_load_container_app_overview(

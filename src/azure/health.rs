@@ -11,10 +11,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::azure::auth::AzureAuth;
+use crate::azure::container_app_revisions::{self, ActiveRevisionMeta, RevisionInfo};
+use crate::azure::demo;
 use crate::azure::metrics::{self, MetricKind, MetricSeries};
 use crate::azure::resource_health::{self, AvailabilityState, ResourceAvailability};
 use crate::azure::resources::{Resource, ResourceKind};
-use crate::azure::{container_app_revisions, demo};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum HealthStatus {
@@ -70,32 +71,79 @@ pub struct HealthReport {
     pub metrics: Result<Vec<MetricSeries>, String>,
 }
 
-/// Loads the health signals of one resource and derives its status.
+/// The platform's availability signal for one resource, from whichever
+/// endpoint is authoritative for its kind.
+#[derive(Clone, Debug)]
+pub struct AvailabilitySignal {
+    pub availability: ResourceAvailability,
+    /// `Some` only when the signal came from a Container App's revisions: the
+    /// display metadata of its active revision, from the same response (itself
+    /// `None` when no revision is active). `None` for every other kind.
+    pub revision_meta: Option<Option<ActiveRevisionMeta>>,
+}
+
+impl AvailabilitySignal {
+    /// The signal for a resource of the mock tenant. Mirrors the choice of
+    /// source in [`fetch_availability`].
+    pub fn demo(resource_id: &str, kind: ResourceKind) -> Self {
+        match kind {
+            ResourceKind::ContainerApp => demo::revision_info(resource_id).into(),
+            _ => demo::availability(resource_id).into(),
+        }
+    }
+}
+
+impl From<RevisionInfo> for AvailabilitySignal {
+    fn from(info: RevisionInfo) -> Self {
+        Self {
+            availability: info.availability,
+            revision_meta: Some(info.active_revision),
+        }
+    }
+}
+
+impl From<ResourceAvailability> for AvailabilitySignal {
+    fn from(availability: ResourceAvailability) -> Self {
+        Self {
+            availability,
+            revision_meta: None,
+        }
+    }
+}
+
+/// Fetch the availability signal for one resource. The single place that
+/// decides where it comes from, shared by the TUI badge and `azpect health`.
 ///
-/// Container Apps use their revisions as the availability signal, because Resource Health returns `Unknown` for them
-/// even when a revision failed. The TUI does the same in `spawn_load_health`, but there each signal is its own event
-/// -> keep the two in step.
+/// Container Apps don't expose meaningful state via the generic
+/// Microsoft.ResourceHealth endpoint — it returns `Unknown` even when active
+/// revisions are ActivationFailed/Unhealthy. Their revisions endpoint gives
+/// both the authoritative availability and the display metadata of the active
+/// revision, so one fetch yields both.
+pub async fn fetch_availability(
+    auth: &AzureAuth,
+    resource_id: &str,
+    kind: ResourceKind,
+) -> anyhow::Result<AvailabilitySignal> {
+    if auth.is_demo() {
+        return Ok(AvailabilitySignal::demo(resource_id, kind));
+    }
+    Ok(match kind {
+        ResourceKind::ContainerApp => container_app_revisions::fetch(auth, resource_id)
+            .await?
+            .into(),
+        _ => resource_health::fetch(auth, resource_id).await?.into(),
+    })
+}
+
+/// Loads the health signals of one resource and derives its status. Uses the
+/// same two fetches as the TUI's `spawn_load_health`, which only differs in
+/// delivering each signal as its own event.
 pub async fn check(auth: &AzureAuth, resource: &Resource) -> HealthReport {
-    let (availability, metrics) = if auth.is_demo() {
-        (
-            Ok(demo::availability(&resource.id)),
-            Ok(demo::health_metrics(&resource.id, resource.kind)),
-        )
-    } else {
-        tokio::join!(
-            async {
-                match resource.kind {
-                    ResourceKind::ContainerApp => {
-                        container_app_revisions::fetch(auth, &resource.id)
-                            .await
-                            .map(|info| info.availability)
-                    }
-                    _ => resource_health::fetch(auth, &resource.id).await,
-                }
-            },
-            metrics::fetch_health(auth, &resource.id, resource.kind),
-        )
-    };
+    let (availability, metrics) = tokio::join!(
+        fetch_availability(auth, &resource.id, resource.kind),
+        metrics::fetch_health(auth, &resource.id, resource.kind),
+    );
+    let availability = availability.map(|signal| signal.availability);
     let status = derive(
         metrics.as_deref().unwrap_or_default(),
         resource.state.as_deref(),
@@ -586,6 +634,44 @@ mod tests {
             derive(&metrics, Some("Running"), Some(AvailabilityState::Degraded)),
             HealthStatus::Critical
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_availability_carries_revision_meta_only_for_container_apps() {
+        let auth = AzureAuth::demo();
+        let app = fetch_availability(&auth, "/r/ca-checkout-api", ResourceKind::ContainerApp)
+            .await
+            .unwrap();
+        assert!(matches!(app.revision_meta, Some(Some(_))));
+
+        let func = fetch_availability(&auth, "/r/func-webhook-relay", ResourceKind::FunctionApp)
+            .await
+            .unwrap();
+        assert_eq!(func.availability.state, AvailabilityState::Degraded);
+        assert!(func.revision_meta.is_none());
+    }
+
+    #[tokio::test]
+    async fn check_reads_both_signals_in_demo_mode() {
+        let resource = Resource {
+            id: "/r/func-webhook-relay".to_string(),
+            name: "func-webhook-relay".to_string(),
+            kind: ResourceKind::FunctionApp,
+            location: String::new(),
+            resource_group: String::new(),
+            subscription_id: String::new(),
+            state: Some("Running".to_string()),
+            created_at: None,
+            modified_at: None,
+            meta: Default::default(),
+        };
+        let report = check(&AzureAuth::demo(), &resource).await;
+        assert_eq!(
+            report.availability.unwrap().state,
+            AvailabilityState::Degraded
+        );
+        assert!(window_errors(&report.metrics.unwrap()).is_some());
+        assert_ne!(report.status, HealthStatus::Healthy);
     }
 
     #[test]

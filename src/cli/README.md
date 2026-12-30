@@ -10,6 +10,10 @@ azpect logs ca-checkout-api --since 1d --errors --search redis --limit 20
 azpect metrics ca-checkout-api --since 7d
 ```
 
+> **Experimental.** Command names, options and the output format (text and
+> `--json`) can change in any release, without a major version bump. If a
+> script depends on the output, pin the `azpect` version.
+
 The default output is short: tab-separated tables and one line per log row.
 Add `--json` for the full data. A resource is its exact name, or its full Azure
 ID when more than one resource has that name. `--since` accepts `1h`, `1d` or

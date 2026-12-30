@@ -33,6 +33,9 @@ to investigate your Azure resources with the same `az login` session as the TUI.
 See the [CLI README](src/cli/README.md) for examples, options, and a skill that
 you can give to your AI agents.
 
+The CLI is experimental: command names, options and the output format (text
+and `--json`) can change in any release.
+
 ## Demo mode
 
 ```sh
